@@ -13,8 +13,46 @@ const API_BASE = import.meta.env.VITE_API_BASE || '';
  */
 const depots = new WeakMap<Blob, string>();
 
+/**
+ * Dépôts faits depuis un document de la bibliothèque (« Relancer », « Traduire
+ * à nouveau ») : le File est un simple repère VIDE, le contenu reste sur le
+ * serveur. On retient le document d'origine pour refaire le dépôt s'il expire.
+ */
+const sourcesDocument = new WeakMap<Blob, string>();
+
 export function depotDe(blob: Blob): string | undefined {
   return depots.get(blob);
+}
+
+/** Identifiant du document de la bibliothèque d'où vient ce dépôt, s'il y en a un. */
+export function documentSourceDe(blob: Blob): string | undefined {
+  return sourcesDocument.get(blob);
+}
+
+async function creerDepotDocument(docId: string): Promise<string> {
+  const appel = () => fetch(`${API_BASE}/api/upload/document/${encodeURIComponent(docId)}`, {
+    method: 'POST',
+    headers: { 'X-API-Key': API_KEY, ...authHeader() },
+  });
+  let res = await appel();
+  if (res.status === 401 && await refreshAccessToken()) res = await appel();
+  if (!res.ok) throw new Error(`depot_document_${res.status}`);
+  const id = ((await res.json()) as { upload_id?: string }).upload_id;
+  if (!id) throw new Error('depot_document_sans_id');
+  return id;
+}
+
+/**
+ * Dépose l'original d'un document de la bibliothèque, sans qu'il transite par
+ * le navigateur. Renvoie un File vide qui ne sert que de repère : il ne doit
+ * jamais être lu ni envoyé. Lève une erreur si l'original n'est plus là.
+ */
+export async function deposerDocument(docId: string, nom: string): Promise<File> {
+  const id = await creerDepotDocument(docId);
+  const f = new File([], nom);
+  depots.set(f, id);
+  sourcesDocument.set(f, docId);
+  return f;
 }
 
 function envoyer(file: File, onProgress: (pct: number) => void, signal: AbortSignal) {
@@ -72,6 +110,14 @@ export async function postAvecFichier(
   const id = depots.get(file);
   const res = await appel(id);
   if (id && res.status === 410) {
+    // Source = document de la bibliothèque : le File est vide, on ne le renvoie
+    // jamais ; le dépôt est refait depuis l'original conservé par le serveur.
+    const docId = sourcesDocument.get(file);
+    if (docId) {
+      const neuf = await creerDepotDocument(docId);
+      depots.set(file, neuf);
+      return appel(neuf);
+    }
     depots.delete(file);
     return appel(undefined);
   }

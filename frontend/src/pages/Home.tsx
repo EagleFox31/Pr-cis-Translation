@@ -35,6 +35,7 @@ import { openNouveautes } from '../components/nouveautes/nouveautesBus';
 import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
+import { deposerDocument, documentSourceDe } from '../services/depot';
 import { texteAvis } from '../lib/avis';
 
 
@@ -74,6 +75,9 @@ export default function Home() {
   // en direct, où la source est le fichier local que l'utilisateur vient de
   // déposer, dans son format d'origine.
   const [sourceIsPdf, setSourceIsPdf] = useState(false);
+  // Document de la bibliothèque dont l'original sert de source à la traduction
+  // en cours (relance, nouvelle traduction) : le File envoyé est un repère vide.
+  const [docSourceId, setDocSourceId] = useState<string | null>(null);
   const [translatedBlob, setTranslatedBlob] = useState<Blob | null>(null);
   // Le blob traduit affiché est-il DÉJÀ un PDF ?
   //
@@ -255,8 +259,27 @@ export default function Home() {
       // Mémorisé pour rejouer après un achat de pages (402) : en ENTIER, un
       // achat sert à couvrir tout le document, jamais à rejouer une version partielle.
       lastConfigRef.current = { ...config, coverOnly: false };
-      setSelectedFile(file);
-      setSourceIsPdf(false);      // fichier local, format d'origine
+      const token = ++openToken.current;
+      const docSource = documentSourceDe(file);
+      setDocSourceId(docSource ?? null);
+      if (docSource) {
+        // Dépôt fait depuis la bibliothèque : le File n'est qu'un repère vide
+        // (le serveur détient l'original). Le panneau gauche affiche la
+        // conversion PDF de l'original, comme à l'ouverture du document.
+        setSelectedFile(null);
+        setSourceIsPdf(true);
+        setSourceEnAttente(true);
+        getOriginalBlob(docSource, true).then((src) => {
+          if (openToken.current === token && src) {
+            setSelectedFile(new File([src], file.name, { type: 'application/pdf' }));
+          }
+        }).catch(() => { /* panneau gauche vide : le viewer le gère */ })
+          .finally(() => { if (openToken.current === token) setSourceEnAttente(false); });
+      } else {
+        setSelectedFile(file);
+        setSourceIsPdf(false);      // fichier local, format d'origine
+        setSourceEnAttente(false);
+      }
       setTargetLang(targetLang);
       // Une traduction EN DIRECT reçoit ses pages par le flux : elle n'a rien
       // à redemander au serveur. Sans cette remise à zéro, l'effet d'aperçu
@@ -297,7 +320,7 @@ export default function Home() {
           refresh();
         });
     },
-    [stream, saveDocument, refresh, t],
+    [stream, saveDocument, refresh, getOriginalBlob, t],
   );
 
   // ---- Library preview ----
@@ -366,36 +389,55 @@ export default function Home() {
   );
 
   // ---- Retry : relance la traduction d'un document en erreur ----------------
-  const handleRetry = useCallback(
-    async (doc: import('../hooks/useDocumentLibrary').DocMeta) => {
-      const blob = await getOriginalBlob(doc.id);
-      // Original illisible ou vide (écrit disque plein) : il n'y a rien à
-      // relancer, le fichier doit être renvoyé.
-      if (!blob || blob.size === 0) {
+  // Un seul chemin pour « Relancer » et « Traduire à nouveau » : l'original est
+  // déposé côté serveur (même dépôt qu'un fichier choisi à l'écran), il ne
+  // descend plus dans le navigateur pour être renvoyé.
+  const lancerDepuisDocument = useCallback(
+    async (doc: DocMeta, reprise: boolean, targetLang?: string) => {
+      let file: File;
+      try {
+        file = await deposerDocument(doc.id, doc.originalName);
+      } catch {
+        // Original absent du serveur (404, 410) ou dépôt impossible : le
+        // fichier doit être renvoyé.
         showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
         return;
       }
-      const file = new File([blob], doc.originalName);
-      // L'ancien document n'est supprimé qu'une fois le nouveau ACCEPTÉ : le
-      // supprimer d'abord purgeait le dossier du job, et avec lui les pages
-      // déjà traduites que la relance aurait reprises. Refusée (quota, 402),
-      // la relance laisse l'ancien en place.
       // Mêmes réglages qu'au départ : ce sont eux qui retrouvent les pages
       // déjà traduites (sinon tout repart de zéro, et à un autre prix).
-      handleStartTranslate({
+      const reglages = {
         file,
-        targetLang: doc.targetLang,
         pages: doc.reglages?.pages ?? '',
         debug: false,
         precise: doc.reglages?.precise ?? false,
         beta: doc.reglages ? doc.reglages.beta : undefined,
-        images: doc.reglages?.qsuffix?.includes('_img') ?? false,
-        // Le serveur ne compte la remise que pour un document interrompu.
-        resumeOf: STATUTS_REPRENABLES.includes(doc.status) ? doc.id : undefined,
-        onAccepted: () => { deleteDocument(doc.id, { immediat: true }).catch(() => { /* déjà parti */ }); },
-      });
+      };
+      if (reprise) {
+        // L'ancien document n'est supprimé qu'une fois le nouveau ACCEPTÉ : le
+        // supprimer d'abord purgeait le dossier du job, et avec lui les pages
+        // déjà traduites que la relance aurait reprises. Refusée (quota, 402),
+        // la relance laisse l'ancien en place.
+        handleStartTranslate({
+          ...reglages,
+          targetLang: doc.targetLang,
+          images: doc.reglages?.qsuffix?.includes('_img') ?? false,
+          // Le serveur ne compte la remise que pour un document interrompu.
+          resumeOf: STATUTS_REPRENABLES.includes(doc.status) ? doc.id : undefined,
+          onAccepted: () => { deleteDocument(doc.id, { immediat: true }).catch(() => { /* déjà parti */ }); },
+        });
+      } else {
+        setShowLibrary(false);
+        // Rien n'est supprimé. Les images sont proposées après le texte, comme
+        // pour un nouveau dépôt.
+        handleStartTranslate({ ...reglages, targetLang: targetLang ?? doc.targetLang, images: false });
+      }
     },
-    [getOriginalBlob, deleteDocument, handleStartTranslate, t],
+    [deleteDocument, handleStartTranslate, t],
+  );
+
+  const handleRetry = useCallback(
+    (doc: DocMeta) => lancerDepuisDocument(doc, true),
+    [lancerDepuisDocument],
   );
 
   // ---- Traduire à nouveau : un document terminé, depuis son original -------
@@ -405,23 +447,9 @@ export default function Home() {
   const handleRetranslate = useCallback(
     async (doc: DocMeta, targetLang: string) => {
       setARetraduire(null);
-      const blob = await getOriginalBlob(doc.id);
-      if (!blob || blob.size === 0) {
-        showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
-        return;
-      }
-      setShowLibrary(false);
-      handleStartTranslate({
-        file: new File([blob], doc.originalName),
-        targetLang,
-        pages: doc.reglages?.pages ?? '',
-        debug: false,
-        precise: doc.reglages?.precise ?? false,
-        beta: doc.reglages ? doc.reglages.beta : undefined,
-        images: doc.reglages?.qsuffix?.includes('_img') ?? false,
-      });
+      await lancerDepuisDocument(doc, false, targetLang);
     },
-    [getOriginalBlob, handleStartTranslate, t],
+    [lancerDepuisDocument],
   );
 
   // ---- Demande venue du tiroir d'une autre page (admin, intégrations) -------
@@ -971,6 +999,11 @@ export default function Home() {
     if (libraryDocId) {
       blob = await getOriginalBlob(libraryDocId);
       name = documents.find((d) => d.id === libraryDocId)?.originalName ?? name;
+    } else if (docSourceId) {
+      // Traduction lancée depuis la bibliothèque : le panneau gauche n'a que la
+      // conversion PDF, l'original est celui du serveur.
+      blob = await getOriginalBlob(docSourceId);
+      name = documents.find((d) => d.id === docSourceId)?.originalName ?? name;
     } else {
       blob = selectedFile ?? undefined;
     }
@@ -983,7 +1016,7 @@ export default function Home() {
     a.click();
     URL.revokeObjectURL(url);
     document.body.removeChild(a);
-  }, [adminDoc, libraryDocId, selectedFile, documents, getOriginalBlob, t]);
+  }, [adminDoc, libraryDocId, docSourceId, selectedFile, documents, getOriginalBlob, t]);
 
   // Aperçu du panneau « traduit » : blob final si dispo, sinon PDF partiel
   // (pages déjà prêtes), mis à jour au fil de l'eau pendant le streaming.
@@ -1190,7 +1223,7 @@ export default function Home() {
           onRideauChange={setRideau}
           onPageChange={setCurrentPage}
           onDownload={handleDownload}
-          onDownloadOriginal={selectedFile || adminDoc ? handleDownloadOriginal : undefined}
+          onDownloadOriginal={selectedFile || docSourceId || adminDoc ? handleDownloadOriginal : undefined}
           onRetranslate={docRetraduisible ? () => setARetraduire(docRetraduisible) : undefined}
           onPagesLoaded={setNumPages}
           onLibraryOpen={() => setShowLibrary(true)}
