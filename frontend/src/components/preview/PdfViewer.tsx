@@ -105,6 +105,8 @@ interface PdfViewerProps {
   targetLabel?: string;
   /** true = chargement en cours (ne PAS afficher la démo). */
   previewLoading?: boolean;
+  /** Original encore en conversion : message d'attente sur son panneau. */
+  sourceLoading?: boolean;
   /** Manque de crédits (402) : pages à régler. Le panneau traduit affiche
    *  l'invitation à payer, avec le bouton dessous, au lieu du message d'attente. */
   creditsNeeded?: number | null;
@@ -155,6 +157,7 @@ export default function PdfViewer({
   sourceLabel,
   targetLabel,
   previewLoading = false,
+  sourceLoading = false,
   creditsNeeded,
   onBuyPages,
   pagesCovered,
@@ -578,11 +581,29 @@ export default function PdfViewer({
         style={{ flexShrink: 0, display: voletVu && voletVu !== 'source' ? 'none' : undefined }}
       >
         {!rideau && <span className="cv-lang-badge fr">{libelleSource}</span>}
-        <div className="cv" id="cv-fr">
+        <div className="cv" id="cv-fr" style={sourceLoading ? { position: 'relative' } : undefined}>
           <canvas
             id="pdf-canvas-original"
             style={{ display: 'block', height: 'auto', margin: '0 auto' }}
           />
+          {sourceLoading && (
+            <div
+              style={{
+                position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', gap: '12px',
+                background: 'rgba(248,250,252,0.75)', backdropFilter: 'blur(1px)', color: 'var(--gray-500)',
+              }}
+            >
+              <motion.span
+                animate={{ rotate: 360 }}
+                transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
+                style={{ display: 'inline-flex' }}
+              >
+                <Loader2 size={30} strokeWidth={2.2} color="#2563eb" />
+              </motion.span>
+              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--gray-700)' }}>{t('preview.loading')}</span>
+            </div>
+          )}
         </div>
       </div>
 
