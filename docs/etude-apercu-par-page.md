@@ -96,6 +96,28 @@ Ce parcours suit les visualiseurs de référence : Syncfusion, Telerik « load o
 
 Le téléchargement ne change pas. Il assemble à partir de l'original et de la traduction, garde les contrôles de paiement en place (402, `sans_libres`, `_garder_pages`), et produit donc le même fichier qu'aujourd'hui.
 
+## 6 bis. Lot 2 : conception retenue (27/11)
+
+**Existant mesuré.**
+- Le lecteur ([PdfViewer.tsx](../frontend/src/components/preview/PdfViewer.tsx)) montre une page à la fois (`currentPage`). Il ne lit le document que par `numPages` et `getPage(n)`.
+- L'aperçu traverse quatre composants (Accueil → StorySection → DocumentPreview → PdfViewer) sous la forme d'un `Blob`. Le voile d'essai et les pages périmées se repèrent à l'identité de ce `Blob`.
+- Le lot 1 range déjà chaque diapositive rendue dans `<partiel>.pages/{n}.pdf`. Il tient aussi la liste des pages prêtes (`partial_pages`).
+
+**Choix.**
+- **Serveur.**
+  - `GET /api/translate/partial/{job}/pages` renvoie la fiche du document : nombre de pages, format, pages prêtes, pages filigranées.
+  - `GET /api/translate/partial/{job}/pages/{n}` renvoie le PDF d'une seule page.
+  - Les deux adresses font le même contrôle que `/partial` : propriétaire, droit de lecture, `no-store`.
+  - Une page non due part rastérisée et filigranée. Ce rendu est gardé dans `{n}.wm.pdf`, ce qui évite de le refaire à chaque requête.
+  - Un job qui n'est pas découpé en pages (PDF, Word, Excel) répond 404 : le navigateur garde alors `/partial`.
+- **Navigateur.**
+  - Un objet `ApercuPages` imite un document pdf.js : il expose `numPages` et `getPage(n)`, et télécharge chaque page à la première demande, une seule fois.
+  - Il hérite de `Blob`, ce qui lui permet de traverser les quatre composants sans changer leurs props. Le voile et les pages périmées continuent de s'appuyer sur son identité.
+  - À chaque page prête, seule la fiche (quelques octets) est redemandée.
+  - La page affichée est chargée, et ses deux voisines sont préchargées.
+- **Écart avec le § 5 bis.** `IntersectionObserver` et l'annulation au défilement ne servent pas ici, car le lecteur ne montre qu'une page à la fois. La page courante et ses voisines tiennent ce rôle.
+- **Hors lot 2.** La réouverture depuis « Mes documents » passe par `/api/documents/{id}/preview`, qui envoie encore le partiel entier. Elle sera traitée à part.
+
 ## 7. Impacts
 
 - **Sécurité.**

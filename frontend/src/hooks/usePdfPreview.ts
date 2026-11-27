@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react';
 import { authHeader } from '../services/api';
 import { postAvecFichier } from '../services/depot';
 import i18n from '../i18n';
+import { ApercuPages } from '../lib/apercuPages';
 
 // Pas de valeur de repli : une clé écrite ici part dans le dépôt, et le repli
 // rendait l'oubli de `VITE_API_KEY` invisible — tout marchait avec la clé
@@ -127,8 +128,8 @@ export function usePdfPreview(
       return;
     }
 
-    // PDF natif : pas de conversion.
-    if (tgtExt === 'pdf') {
+    // PDF natif ou aperçu servi page par page : pas de conversion.
+    if (tgtExt === 'pdf' || translated instanceof ApercuPages) {
       setTranslatedPdf(translated);
       return;
     }

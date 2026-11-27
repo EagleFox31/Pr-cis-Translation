@@ -284,11 +284,15 @@ export default function Home() {
           setTranslatedIsPdf(false);   // le RÉSULTAT est au format d'origine
           setTranslatedFilename(result.filename);
           const ext = result.filename.split('.').pop()?.toLowerCase() ?? 'pdf';
-          saveDocument(result.blob, result.filename, {
-            originalName: file.name,
-            targetLang,
-            ext,
-          });
+          // Visiteur : la bibliothèque locale garde le fichier lui-même ; un
+          // aperçu par pages (0 octet, essai) n'est pas un fichier à garder.
+          if (user || result.blob.size > 0) {
+            saveDocument(result.blob, result.filename, {
+              originalName: file.name,
+              targetLang,
+              ext,
+            });
+          }
           // Le serveur a déjà appliqué le budget choisi (Bêta, forfait ou
           // pages achetées) : le nom du forfait ne décrit pas cette livraison.
           // Aperçu ouvert : la barre d'outils dit déjà « Traduction terminée ».
@@ -301,7 +305,7 @@ export default function Home() {
           refresh();
         });
     },
-    [stream, saveDocument, refresh, t],
+    [stream, saveDocument, refresh, t, user],
   );
 
   // ---- Library preview ----
@@ -726,7 +730,10 @@ export default function Home() {
     // le blob local contiendrait les pages voilées.
     if (isTrialMode) { versTarifs(); return; }
     const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
-    const blob = frais ?? stream.result?.blob ?? translatedBlob;
+    // Aperçu par pages (0 octet) : ce n'est pas un fichier téléchargeable.
+    const blob = [frais, stream.result?.blob, translatedBlob].find((b) => b && b.size > 0);
+    // Résultat refusé (402) : seul l'aperçu existe, le fichier s'achète.
+    if (!blob && stream.result) { versTarifs(); return; }
     if (blob && translatedFilename) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

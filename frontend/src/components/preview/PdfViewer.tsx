@@ -4,6 +4,7 @@ import { motion } from 'motion/react';
 import { Loader2, Hourglass, Lock, FileX, ChevronsLeftRight } from 'lucide-react';
 import type { PagesIllisiblesVue } from '../../hooks/usePagesIllisibles';
 import { chargerPdfjs } from '../../lib/pdfjs';
+import { ApercuPages } from '../../lib/apercuPages';
 import ScanPageOverlay from './ScanPageOverlay';
 import type { Ajustement } from './ViewerToolbar';
 
@@ -261,7 +262,17 @@ export default function PdfViewer({
   // Le traduit garde l'ancien document affiché pendant que le suivant s'ouvre ;
   // l'original, lui, change de document — on ne montre pas le précédent.
   const docOrig = usePdfDoc(sourceFile, false);
-  const docTrad = usePdfDoc(translatedBlob, true);
+  // Aperçu servi page par page : c'est déjà un document pour le lecteur, qui
+  // ne télécharge que les pages demandées. Rien à ouvrir ni à fermer ici.
+  const parPages = translatedBlob instanceof ApercuPages ? translatedBlob : null;
+  const docTradEntier = usePdfDoc(parPages ? null : translatedBlob, true);
+  const docTrad = parPages ?? docTradEntier;
+  // Les voisines de la page affichée arrivent d'avance : tourner la page ne
+  // fait pas attendre le réseau.
+  useEffect(() => {
+    if (!parPages) return;
+    for (const n of [currentPage, currentPage + 1, currentPage - 1]) parPages.precharger(n);
+  }, [parPages, currentPage]);
   // Gabarit sans contenu : donne aux cadres le format du document (16:9 pour
   // une présentation, A4 sinon) avant l'arrivée du PDF — ou s'il n'arrive pas.
   const gabaritVide = useMemo(() => {

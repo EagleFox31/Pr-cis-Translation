@@ -945,15 +945,22 @@ def run_pptx_progressive_job(
         # disque (`<partiel>.pages/{n}.pdf`) ; celles pas encore rendues sont
         # montrées « en attente » dans le partiel.
         marque_rendu = render_cache.marque_polices()
+        _taille_apercu = taille_diapositive(original_path)
         _apercu = ApercuParPage(
             extraire=_extraire_diapos,
             convertir=lambda octets: convert_to_pdf_bytes(octets, "pptx",
                                                           use_cache=False),
             dossier=partial_path + ".pages",
             total=total_slides,
-            taille=taille_diapositive(original_path),
+            taille=_taille_apercu,
             extension="pptx",
         )
+        # Fiche de l'aperçu page à page : sa présence dit au serveur que
+        # `/partial/{job}/pages` existe pour ce job (format en points PDF).
+        jobs.set(job_id, apercu_pages={
+            "total": total_slides,
+            "taille": [float(_taille_apercu[0]), float(_taille_apercu[1])],
+        })
 
         def _afficher_slide(slide_num: int):
             return _afficher_slides([slide_num])
@@ -1008,12 +1015,13 @@ def run_pptx_progressive_job(
                 # quelle : plus de socle pour la porter, elle est rendue seule
                 # AVANT d'être annoncée, pour que le partiel la contienne.
                 with _display_lock:
-                    _afficher_slide(slide_num)
+                    apercu_ok = _afficher_slide(slide_num)
                 with done_lock:
                     done += 1
                     cur_done = done
                 jobs.emit(job_id, "page", {"page": slide_num, "status": "copied",
-                             "done": cur_done, "total": total})
+                             "done": cur_done, "total": total,
+                             "apercu": apercu_ok})
                 jobs.sync_progress(job_id, cur_done, total)
                 return
 

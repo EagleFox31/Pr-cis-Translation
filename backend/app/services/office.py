@@ -99,17 +99,37 @@ def convert_to_pdf_bytes(file_bytes: bytes, ext: str,
     return data
 
 
-# Diapositives converties ensemble au plus. Le deck ENTIER d'un seul tenant a
-# coûté 1 494 Mo à LibreOffice sur 75 diapositives (docs/etude-apercu-par-page.md),
-# assez pour tuer le serveur à 1 Go ; une diapositive seule : ~300 Mo.
+# Le deck ENTIER d'un seul tenant a coûté 1 494 Mo à LibreOffice sur 75
+# diapositives (docs/etude-apercu-par-page.md), assez pour tuer le serveur à
+# 1 Go ; une diapositive seule : ~300 Mo, soit ~16 Mo de plus par diapositive.
+# Jusqu'à ce seuil (~600 Mo), le deck est converti d'un coup, bien plus vite ;
+# au-delà, une diapositive à la fois.
+DIAPOS_D_UN_COUP = 20
 DIAPOS_PAR_CONVERSION = 1
 
 
 def _convertir(file_bytes: bytes, ext: str) -> bytes:
     from engines.office import convert_to_pdf
-    if ext != "pptx" or _nb_diapos(file_bytes) <= DIAPOS_PAR_CONVERSION:
+    if ext != "pptx":
         return convert_to_pdf(file_bytes, ext)
+    nb = _nb_diapos(file_bytes)
+    if nb <= DIAPOS_D_UN_COUP:
+        rendu = convert_to_pdf(file_bytes, ext)
+        # Page n = diapositive n : une diapositive masquée, que LibreOffice
+        # n'exporte pas, décalerait toutes les suivantes. Le découpage, lui,
+        # la remplace par une page blanche.
+        if nb <= 1 or _nb_pages(rendu) == nb:
+            return rendu
     return _pptx_par_diapos(file_bytes, convert_to_pdf)
+
+
+def _nb_pages(pdf: bytes) -> int:
+    import fitz
+    try:
+        with fitz.open(stream=pdf, filetype="pdf") as doc:
+            return doc.page_count
+    except Exception:
+        return -1
 
 
 def _nb_diapos(file_bytes: bytes) -> int:
@@ -125,10 +145,11 @@ def _nb_diapos(file_bytes: bytes) -> int:
 
 def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
     """Un PPTX converti `DIAPOS_PAR_CONVERSION` diapositives à la fois, puis
-    réassemblé : même PDF que le deck entier, sans son pic de mémoire.
+    réassemblé : le PDF du deck entier, sans son pic de mémoire.
 
-    Un lot rendu sans page (diapositive masquée, que LibreOffice n'exporte pas
-    non plus dans le deck entier) est simplement absent du résultat."""
+    Un lot rendu sans page (diapositive masquée, que LibreOffice n'exporte pas)
+    est remplacé par autant de pages blanches : la page n reste la
+    diapositive n, comme dans l'aperçu progressif."""
     import tempfile
     import fitz
     import engines
@@ -141,6 +162,7 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
             eng._extract_zip(source)
             total = eng.slide_count()
             lot_path = os.path.join(td, "lot.pptx")
+            blanches: list[tuple[int, int]] = []   # (position, nombre)
             with fitz.open() as sortie:
                 for debut in range(1, total + 1, DIAPOS_PAR_CONVERSION):
                     nums = set(range(debut, min(total, debut + DIAPOS_PAR_CONVERSION - 1) + 1))
@@ -151,9 +173,20 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
                         if lot.page_count > len(nums):
                             raise ValueError(f"{lot.page_count} page(s) rendue(s) "
                                              f"pour {len(nums)} diapositive(s)")
+                        if lot.page_count == 0:
+                            blanches.append((debut - 1, len(nums)))
                         sortie.insert_pdf(lot)
                 if not sortie.page_count:
                     raise ValueError("Aucune diapositive rendue.")
+                if sortie.page_count + sum(k for _, k in blanches) != total:
+                    raise ValueError(f"{sortie.page_count} page(s) rendue(s) "
+                                     f"pour {total} diapositive(s)")
+                if sortie.page_count == 0:
+                    raise ValueError(f"aucune page rendue pour {total} diapositive(s)")
+                largeur, hauteur = sortie[0].rect.width, sortie[0].rect.height
+                for position, k in blanches:   # croissantes : positions finales
+                    for i in range(k):
+                        sortie.new_page(pno=position + i, width=largeur, height=hauteur)
                 return sortie.tobytes(garbage=3, deflate=True)
         finally:
             eng._cleanup_temp()
