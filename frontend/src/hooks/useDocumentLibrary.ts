@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import api, { authFetch } from '../services/api';
 import i18n from '../i18n';
@@ -162,6 +162,9 @@ function toMeta(d: any): DocMeta {
 
 const LS_LEGACY = 'precis_doc_library';
 
+/** Temps laissé pour annuler une suppression avant qu'elle parte au serveur. */
+export const DELAI_ANNULATION_MS = 5000;
+
 /**
  * Bibliothèque de documents.
  *
@@ -172,7 +175,16 @@ const LS_LEGACY = 'precis_doc_library';
  */
 export function useDocumentLibrary() {
   const { user, refreshUser } = useAuth();
-  const [documents, setDocuments] = useState<DocMeta[]>([]);
+  const [tousDocuments, setDocuments] = useState<DocMeta[]>([]);
+  // Suppressions annulables en cours : la ligne est masquée tout de suite, la
+  // requête ne part qu'au bout du délai, et seulement si rien n'a été annulé.
+  const [masques, setMasques] = useState<ReadonlySet<string>>(() => new Set());
+  const documents = useMemo(
+    () => (masques.size ? tousDocuments.filter(d => !masques.has(d.id)) : tousDocuments),
+    [tousDocuments, masques]);
+  const enAttente = useRef(new Map<string, number>());
+  const userRef = useRef(user);
+  userRef.current = user;
   const [loading, setLoading] = useState(false);
   /** La liste du serveur a été lue au moins une fois (distingue « vide » de « pas encore là »). */
   const [charge, setCharge] = useState(false);
@@ -365,21 +377,101 @@ export function useDocumentLibrary() {
     return undefined;
   }, [user]);
 
-  const deleteDocument = useCallback(async (id: string) => {
-    if (user) {
-      await api.delete(`/api/documents/${id}`);
+  const masquer = useCallback((id: string) => {
+    setMasques(prev => new Set(prev).add(id));
+  }, []);
+  const demasquer = useCallback((id: string) => {
+    setMasques(prev => {
+      if (!prev.has(id)) return prev;
+      const suite = new Set(prev);
+      suite.delete(id);
+      return suite;
+    });
+  }, []);
+
+  /** Suppression côté serveur. Un document déjà parti (404) compte comme supprimé. */
+  const supprimerSurServeur = useCallback(async (id: string): Promise<boolean> => {
+    if (!user) return true;
+    try {
+      const res = await api.delete(`/api/documents/${id}`);
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
+  }, [user]);
+
+  /** Supprime sans délai (relance acceptée, sélection, « Tout effacer »). Les
+   *  documents qui échouent restent dans la liste ; un bilan le dit. */
+  const supprimerLot = useCallback(async (ids: string[]) => {
+    const partis = new Set<string>();
+    for (const id of ids) if (await supprimerSurServeur(id)) partis.add(id);
+    if (partis.size) setDocuments(prev => prev.filter(d => !partis.has(d.id)));
+    const echecs = ids.length - partis.size;
+    if (echecs > 0) {
+      showToast('error', i18n.t('library.delete_report', {
+        done: partis.size, total: ids.length, count: echecs,
+      }));
+    }
+  }, [supprimerSurServeur]);
+
+  /** Par défaut, la suppression est annulable pendant `DELAI_ANNULATION_MS` ;
+   *  `immediat` la fait partir tout de suite et lève une erreur si elle échoue. */
+  const deleteDocument = useCallback(async (id: string, options?: { immediat?: boolean }) => {
+    if (options?.immediat) {
+      if (!(await supprimerSurServeur(id))) throw new Error('delete_failed');
       setDocuments(prev => prev.filter(d => d.id !== id));
       return;
     }
-    setDocuments(prev => prev.filter(d => d.id !== id));
-  }, [user]);
+    if (enAttente.current.has(id)) return;
+    masquer(id);
+    const envoyer = async () => {
+      enAttente.current.delete(id);
+      if (await supprimerSurServeur(id)) {
+        setDocuments(prev => prev.filter(d => d.id !== id));
+        demasquer(id);
+      } else {
+        demasquer(id);
+        showToast('error', i18n.t('library.delete_failed'));
+      }
+    };
+    enAttente.current.set(id, window.setTimeout(envoyer, DELAI_ANNULATION_MS));
+    showToast('info', i18n.t('library.deleted'), undefined, {
+      label: i18n.t('library.undo'),
+      onClick: () => {
+        const minuteur = enAttente.current.get(id);
+        if (minuteur === undefined) return;   // déjà parti : trop tard
+        window.clearTimeout(minuteur);
+        enAttente.current.delete(id);
+        demasquer(id);
+      },
+    }, { duration: DELAI_ANNULATION_MS });
+  }, [supprimerSurServeur, masquer, demasquer]);
 
-  const clearAll = useCallback(async () => {
-    if (user) {
-      for (const d of documents) await api.delete(`/api/documents/${d.id}`);
-    }
-    setDocuments([]);
-  }, [user, documents]);
+  // Page quittée ou onglet fermé pendant le délai : on n'attend plus, la
+  // suppression part tout de suite (`keepalive` la laisse finir après la
+  // fermeture). Sans cela, un document que l'utilisateur a supprimé reviendrait.
+  useEffect(() => {
+    const envoyerTout = () => {
+      const ids = Array.from(enAttente.current.keys());
+      for (const minuteur of enAttente.current.values()) window.clearTimeout(minuteur);
+      enAttente.current.clear();
+      if (!userRef.current) return;
+      for (const id of ids) {
+        authFetch(`/api/documents/${id}`, { method: 'DELETE', keepalive: true }).catch(() => { /* rien à faire */ });
+      }
+    };
+    window.addEventListener('pagehide', envoyerTout);
+    return () => {
+      window.removeEventListener('pagehide', envoyerTout);
+      envoyerTout();
+    };
+  }, []);
+
+  const deleteDocuments = useCallback(
+    (ids: string[]) => supprimerLot(ids), [supprimerLot]);
+
+  const clearAll = useCallback(
+    () => supprimerLot(documents.map(d => d.id)), [supprimerLot, documents]);
 
   /** Images traduites d'un document du compte ; `[]` si aucune ou hors ligne. */
   const getDocumentImages = useCallback(async (id: string): Promise<DocImage[]> => {
@@ -425,6 +517,6 @@ export function useDocumentLibrary() {
   }, [user, refresh]);
 
   return { documents, loading, charge, erreur, refresh, saveDocument, getBlob, getPreviewBlob,
-           getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal,
+           getOriginalBlob, deleteDocument, deleteDocuments, clearAll, getDocumentImages, setImageOriginal,
            getIllegiblePages, setIllegiblePages };
 }

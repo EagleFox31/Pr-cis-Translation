@@ -32,6 +32,11 @@ export interface RowMenuConfirmation {
   question: string;
   confirmLabel: string;
   cancelLabel: string;
+  /** Montre aussi la question dans le menu (sinon seuls les lecteurs d'écran la lisent). */
+  afficherQuestion?: boolean;
+  /** Entrée qui reçoit le focus à l'ouverture de la confirmation : `confirmer`
+   *  (défaut) ou `annuler` (action lourde : le geste par défaut est de ne rien faire). */
+  focusSur?: 'confirmer' | 'annuler';
 }
 
 export type RowMenuEntry =
@@ -90,7 +95,10 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
   useEffect(() => {
     if (!ouvert) return;
     const liste = items();
-    if (confirmant) { liste[0]?.focus(); return; }
+    if (confirmant) {
+      (confirmant.confirmation?.focusSur === 'annuler' ? liste[1] : liste[0])?.focus();
+      return;
+    }
     const cible = retour.current
       ? liste.find(b => b.dataset.cle === retour.current)
       : undefined;
@@ -204,6 +212,11 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
           onKeyDown={surTouche}>
           {confirmant?.confirmation ? (
             <>
+              {confirmant.confirmation.afficherQuestion && (
+                <li role="presentation" aria-hidden="true" className="menu-question">
+                  {confirmant.confirmation.question}
+                </li>
+              )}
               <li role="none">
                 <button type="button" role="menuitem" className="danger" data-cle="confirmer"
                   aria-describedby={idQuestion}

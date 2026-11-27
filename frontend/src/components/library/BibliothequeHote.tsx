@@ -48,7 +48,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { refreshUser } = useAuth();
-  const { documents, charge, erreur, refresh, getOriginalBlob, deleteDocument, clearAll } = useDocumentLibrary();
+  const { documents, charge, erreur, refresh, getOriginalBlob, deleteDocument, deleteDocuments, clearAll } = useDocumentLibrary();
 
   const versAccueil = useCallback((action: 'apercu' | 'relance', docId: string) => {
     const state: DemandeBibliotheque = { bibliotheque: { action, docId } };
@@ -79,6 +79,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
         versAccueil('apercu', req.docId);
       }}
       onDelete={deleteDocument}
+      onDeleteMany={deleteDocuments}
       onClearAll={clearAll}
       getOriginalBlob={getOriginalBlob}
       onPaid={() => { refresh(); refreshUser(); }}

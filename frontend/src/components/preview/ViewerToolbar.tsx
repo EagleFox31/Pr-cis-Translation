@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft, ZoomIn, ZoomOut, ChevronLeft, ChevronRight,
@@ -96,6 +96,35 @@ export default function ViewerToolbar({
     setArret(mode);
     onStop(mode).catch(() => setArret(null));
   };
+
+  // Annuler est définitif : un premier clic ne fait que demander confirmation.
+  // Pause n'en a pas besoin, elle se reprend.
+  const [confirmerArret, setConfirmerArret] = useState(false);
+  const idConfirmation = useId();
+  const ancreArret = useRef<HTMLSpanElement>(null);
+  const boutonAnnuler = useRef<HTMLButtonElement>(null);
+  const boutonContinuer = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (!isTranslating || arret) setConfirmerArret(false); }, [isTranslating, arret]);
+  useEffect(() => {
+    if (!confirmerArret) return;
+    boutonContinuer.current?.focus();
+    const clic = (e: MouseEvent) => {
+      if (!ancreArret.current?.contains(e.target as Node)) setConfirmerArret(false);
+    };
+    // Échap = Continuer ; capté ici pour ne pas sortir de l'aperçu en même temps.
+    const echap = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setConfirmerArret(false);
+      boutonAnnuler.current?.focus();
+    };
+    document.addEventListener('mousedown', clic);
+    document.addEventListener('keydown', echap, true);
+    return () => {
+      document.removeEventListener('mousedown', clic);
+      document.removeEventListener('keydown', echap, true);
+    };
+  }, [confirmerArret]);
 
   const pct = numPages > 0 ? Math.round((doneCount / numPages) * 100) : 0;
   const isComplete = !isTranslating && doneCount > 0 && doneCount >= numPages;
@@ -267,16 +296,42 @@ export default function ViewerToolbar({
               >
                 <Pause size={15} strokeWidth={2.2} />
               </button>
-              <button
-                onClick={() => demanderArret('cancel')}
-                disabled={!!arret}
-                className="tb-btn ghost"
-                aria-label={t('viewer.cancel', 'Annuler la traduction')}
-                title={t('viewer.cancel', 'Annuler la traduction')}
-                style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
-              >
-                <X size={15} strokeWidth={2.2} />
-              </button>
+              <span ref={ancreArret} className="stop-ancre"
+                onBlur={(e) => {
+                  // Le focus part ailleurs (Tab) : la question se retire d'elle-même.
+                  if (confirmerArret && !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setConfirmerArret(false);
+                  }
+                }}>
+                <button
+                  ref={boutonAnnuler}
+                  onClick={() => setConfirmerArret((v) => !v)}
+                  disabled={!!arret}
+                  className="tb-btn ghost"
+                  aria-label={t('viewer.cancel', 'Annuler la traduction')}
+                  aria-haspopup="dialog"
+                  aria-expanded={confirmerArret}
+                  title={t('viewer.cancel', 'Annuler la traduction')}
+                  style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+                >
+                  <X size={15} strokeWidth={2.2} />
+                </button>
+                {confirmerArret && (
+                  <div role="alertdialog" aria-labelledby={idConfirmation} className="stop-confirm">
+                    <p id={idConfirmation}>{t('library.stop_confirm_question')}</p>
+                    <div className="stop-confirm-actions">
+                      <button type="button" className="tb-btn danger"
+                        onClick={() => { setConfirmerArret(false); demanderArret('cancel'); }}>
+                        {t('library.stop_confirm')}
+                      </button>
+                      <button type="button" ref={boutonContinuer} className="tb-btn"
+                        onClick={() => { setConfirmerArret(false); boutonAnnuler.current?.focus(); }}>
+                        {t('library.stop_continue')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </span>
             </>
           )}
         </div>

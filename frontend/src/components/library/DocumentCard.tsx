@@ -152,7 +152,18 @@ export default function DocumentCard({
     }
     if (enCours && doc.jobId && onStop && arret === null) {
       entrees.push({ key: 'pause', label: t('library.pause'), icon: icone(Pause), onSelect: () => demanderArret('pause') });
-      entrees.push({ key: 'annuler', label: t('library.cancel_translation'), icon: icone(X), onSelect: () => demanderArret('cancel') });
+      // Irréversible : le premier clic ne fait que demander, le focus va sur « Continuer ».
+      entrees.push({
+        key: 'annuler', label: t('library.cancel_translation'), icon: icone(X),
+        onSelect: () => demanderArret('cancel'),
+        confirmation: {
+          question: t('library.stop_confirm_question'),
+          confirmLabel: t('library.stop_confirm'),
+          cancelLabel: t('library.stop_continue'),
+          afficherQuestion: true,
+          focusSur: 'annuler',
+        },
+      });
     }
     // Signaler un problème SUR CE document : il est référencé automatiquement
     // (id + nom), l'utilisateur n'a rien à retrouver.

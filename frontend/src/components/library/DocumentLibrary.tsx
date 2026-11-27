@@ -53,6 +53,8 @@ interface DocumentLibraryProps {
     source: Promise<Blob | undefined>;
   }) => void;
   onDelete: (id: string) => void | Promise<void>;
+  /** Suppression de plusieurs documents d'un coup (sélection) : un bilan dit ceux qui ont échoué. */
+  onDeleteMany: (ids: string[]) => void | Promise<void>;
   onClearAll: () => void;
   getOriginalBlob: (id: string, asPdf?: boolean) => Promise<Blob | undefined>;
   /** Un paiement vient d'aboutir : la liste doit être relue (le `paid` du
@@ -73,7 +75,7 @@ interface DocumentLibraryProps {
 }
 
 export default function DocumentLibrary({
-  isOpen, onClose, documents, onPreview, onDelete, onClearAll,
+  isOpen, onClose, documents, onPreview, onDelete, onDeleteMany, onClearAll,
   getOriginalBlob, onPaid, onRetry, onRetranslate, onStop,
   loading: enChargement = false, erreur: enErreur = false, onRefresh,
 }: DocumentLibraryProps) {
@@ -115,7 +117,7 @@ export default function DocumentLibrary({
     if (!selection || selection.size === 0) return;
     setSuppression(true);
     try {
-      for (const id of selection) await onDelete(id);
+      await onDeleteMany(Array.from(selection));
     } finally {
       setSuppression(false);
       quitterSelection();

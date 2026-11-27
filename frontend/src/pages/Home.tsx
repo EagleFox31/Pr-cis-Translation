@@ -153,7 +153,7 @@ export default function Home() {
   const stream = useStreamingTranslation(user?.plan === 'free');
 
   // ---- Document library ----
-  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
+  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, deleteDocuments, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
 
   // Les droits du document viennent du serveur ; une mise à jour de la
   // bibliothèque après paiement doit aussi débloquer l'aperçu déjà ouvert.
@@ -392,7 +392,7 @@ export default function Home() {
         images: doc.reglages?.qsuffix?.includes('_img') ?? false,
         // Le serveur ne compte la remise que pour un document interrompu.
         resumeOf: STATUTS_REPRENABLES.includes(doc.status) ? doc.id : undefined,
-        onAccepted: () => { deleteDocument(doc.id).catch(() => { /* déjà parti */ }); },
+        onAccepted: () => { deleteDocument(doc.id, { immediat: true }).catch(() => { /* déjà parti */ }); },
       });
     },
     [getOriginalBlob, deleteDocument, handleStartTranslate, t],
@@ -770,7 +770,26 @@ export default function Home() {
   }, [stopJob]);
 
   // ---- Back from preview ----
+  // Quitter l'aperçu ne FAIT QUE fermer le suivi en direct : `stream.cancel()`
+  // coupe le flux local (EventSource), il n'arrête rien côté serveur — pour cela
+  // il y a `stream.stop` (Pause / Annuler). La traduction continue donc ; on le
+  // dit, avec un raccourci pour rouvrir l'aperçu.
+  const documentsRef = useRef(documents);
+  documentsRef.current = documents;
+  const rouvrirRef = useRef<(id: string) => void>(() => {});
+  rouvrirRef.current = (id) => {
+    const doc = documentsRef.current.find((d) => d.id === id);
+    if (!doc) { setShowLibrary(true); return; }
+    handleLibraryPreview({
+      docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
+      enCours: doc.status === 'translating',
+      source: getOriginalBlob(doc.id, true),
+    });
+  };
   const handleBack = useCallback(() => {
+    // Relevé AVANT la fermeture : après, l'état de suivi est remis à zéro.
+    const docEnCours = user && !adminDoc && (stream.isTranslating || suiviBiblio)
+      ? (libraryDocId ?? stream.documentId) : null;
     stream.cancel();
     setShowPreview(false);
     setPreviewFocus(false);         // on quitte aussi le mode agrandi
@@ -782,7 +801,13 @@ export default function Home() {
       setAdminDoc(null);
       if (user) navigate(adminDoc.retour);
     }
-  }, [stream, adminDoc, navigate, user]);
+    if (docEnCours) {
+      showToast('info', t('viewer.keeps_running'), undefined, {
+        label: t('viewer.open'),
+        onClick: () => rouvrirRef.current(docEnCours),
+      }, { duration: 8000 });
+    }
+  }, [stream, adminDoc, navigate, user, suiviBiblio, libraryDocId, t]);
 
   // Déconnexion (ou session expirée) : l'aperçu et le document courant
   // appartiennent au compte qui vient de partir, on les ferme.
@@ -1089,6 +1114,7 @@ export default function Home() {
         onRefresh={refresh}
         onPreview={handleLibraryPreview}
         onDelete={deleteDocument}
+        onDeleteMany={deleteDocuments}
         onClearAll={clearAll}
         getOriginalBlob={getOriginalBlob}
         onPaid={() => { refresh(); refreshUser(); }}
