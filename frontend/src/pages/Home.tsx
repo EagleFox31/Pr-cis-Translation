@@ -22,6 +22,7 @@ import FenetreRetraduire from '../components/library/FenetreRetraduire';
 import { lancerAction } from '../hooks/useActionDocument';
 import { telechargerFichier } from '../lib/telechargerFichier';
 import { telechargerOriginal } from '../lib/telechargerOriginal';
+import { detailLisible } from '../lib/messageErreur';
 import DocumentLibrary from '../components/library/DocumentLibrary';
 import { useAuth } from '../contexts/AuthContext';
 import { useDocumentLibrary, STATUTS_REPRENABLES, type DocMeta } from '../hooks/useDocumentLibrary';
@@ -531,7 +532,7 @@ export default function Home() {
         undefined, { label: t('admin_docs.copy_open', 'Ouvrir ma copie'), onClick: ouvrir });
     } catch (err) {
       showToast('error', t('admin_docs.copy_error', 'La copie n’a pas pu être créée.'),
-        err instanceof Error ? err.message : undefined);
+        detailLisible(err));
     } finally {
       setCopieEnCours(false);
     }
@@ -778,7 +779,7 @@ export default function Home() {
     try {
       await stopTranslation(jobId, mode);
     } catch (err) {
-      showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+      showToast('error', t('story.stop_failed'), detailLisible(err));
       throw err;
     }
     refresh();
@@ -787,7 +788,7 @@ export default function Home() {
     if (stream.isTranslating) {
       // Le flux annonce `stopped` : c'est lui qui fige l'aperçu.
       await stream.stop(mode).catch((err) => {
-        showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+        showToast('error', t('story.stop_failed'), detailLisible(err));
         throw err;
       });
     } else if (libraryJobId) {

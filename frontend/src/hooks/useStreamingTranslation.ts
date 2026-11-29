@@ -4,6 +4,7 @@ import { authHeader, accessToken, refreshAccessToken } from '../services/api';
 import { postAvecFichier } from '../services/depot';
 import i18n from '../i18n';
 import { deviceHeaders } from '../lib/device';
+import { messageErreur } from '../lib/messageErreur';
 import { phrasesAvis, TYPES_AVIS } from '../lib/avis';
 
 // Pas de valeur de repli : cf. usePdfPreview.ts — une clé écrite ici part dans
@@ -528,7 +529,7 @@ export function useStreamingTranslation(deviceSignals = true) {
           };
           ouvrir();
         } catch (err) {
-          const m = err instanceof Error ? err.message : t('story.error_unknown');
+          const m = messageErreur(err, t('story.error_unknown'));
           setState((s) => ({ ...s, isTranslating: false, error: m }));
           reject(new Error(m));
         }

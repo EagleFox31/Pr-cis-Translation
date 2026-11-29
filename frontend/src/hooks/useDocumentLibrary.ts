@@ -413,15 +413,18 @@ export function useDocumentLibrary() {
   /** Supprime sans délai (relance acceptée, sélection, « Tout effacer »). Les
    *  documents qui échouent restent dans la liste ; un bilan le dit. */
   const supprimerLot = useCallback(async (ids: string[]) => {
-    const partis = new Set<string>();
-    for (const id of ids) if (await supprimerSurServeur(id)) partis.add(id);
-    if (partis.size) setDocuments(prev => prev.filter(d => !partis.has(d.id)));
-    const echecs = ids.length - partis.size;
-    if (echecs > 0) {
-      showToast('error', i18n.t('library.delete_report', {
-        done: partis.size, total: ids.length, count: echecs,
-      }));
-    }
+    const lancer = async (lot: string[]): Promise<void> => {
+      const partis = new Set<string>();
+      for (const id of lot) if (await supprimerSurServeur(id)) partis.add(id);
+      if (partis.size) setDocuments(prev => prev.filter(d => !partis.has(d.id)));
+      const restants = lot.filter(id => !partis.has(id));
+      if (restants.length > 0) {
+        showToast('error', i18n.t('library.delete_report', {
+          done: partis.size, total: lot.length, count: restants.length,
+        }), undefined, { label: i18n.t('common.retry'), onClick: () => { void lancer(restants); } });
+      }
+    };
+    await lancer(ids);
   }, [supprimerSurServeur]);
 
   /** Par défaut, la suppression est annulable pendant `DELAI_ANNULATION_MS` ;

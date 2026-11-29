@@ -12,6 +12,7 @@ import { useActionDocument } from '../../hooks/useActionDocument';
 
 import { baseCode } from '../../lib/languages';
 import ProgressBar from '../ui/ProgressBar';
+import { showToast } from '../ui/Toast';
 import { openSupport } from '../support/supportBus';
 
 // Le badge de langue passait par une table `LANG_LABELS` codée à la main —
@@ -480,7 +481,12 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
   }, [edition]);
   const valider = () => {
     const n = Number(saisie);
-    if (saisie && Number.isInteger(n) && n >= 1 && n <= numPages) onPageChange(n);
+    if (saisie && Number.isInteger(n) && numPages > 0) {
+      const page = Math.min(Math.max(n, 1), numPages);
+      onPageChange(page);
+      // Une page hors du document mène à la plus proche, et on le dit.
+      if (page !== n) showToast('info', t('viewer.page_clamped', { count: numPages, page }));
+    }
     setSaisie(null);
   };
   return (

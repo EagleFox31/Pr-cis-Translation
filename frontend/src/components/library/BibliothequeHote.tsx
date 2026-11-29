@@ -15,6 +15,7 @@ import { useDocumentLibrary, type DocMeta } from '../../hooks/useDocumentLibrary
 import { stopTranslation, type StopMode } from '../../hooks/useStreamingTranslation';
 import { useAuth } from '../../contexts/AuthContext';
 import { showToast } from '../ui/Toast';
+import { detailLisible } from '../../lib/messageErreur';
 
 export interface DemandeBibliotheque {
   bibliotheque: { action: 'apercu' | 'relance'; docId: string };
@@ -60,7 +61,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
     try {
       await stopTranslation(doc.jobId, mode);
     } catch (err) {
-      showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+      showToast('error', t('story.stop_failed'), detailLisible(err));
       throw err;
     }
     refresh();

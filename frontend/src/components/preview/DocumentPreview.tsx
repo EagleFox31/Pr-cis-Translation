@@ -145,7 +145,7 @@ export default function DocumentPreview({
         }}
       >
         <AlertTriangle size={26} strokeWidth={2} />
-        <span style={{ fontSize: '13px' }}>{t('preview.error', { error })}</span>
+        <span style={{ fontSize: '13px' }}>{t('preview.error')}</span>
         <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
           {t('preview.error_hint')}
         </span>

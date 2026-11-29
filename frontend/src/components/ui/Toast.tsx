@@ -29,7 +29,8 @@ export interface ToastOptions {
 export function showToast(
   type: ToastType, title: string, message?: string, action?: ToastAction, options?: ToastOptions,
 ) {
-  const duration = options?.duration ?? (type === 'error' ? 6000 : 4000);
+  // Un message qui propose une action reste le temps de la lire et d'agir.
+  const duration = options?.duration ?? (action ? 12000 : type === 'error' ? 6000 : 4000);
   const toast: ToastMessage = { id: Date.now().toString(), type, title, message, action, duration };
   // Ce que l'utilisateur voit échouer, le Journal le voit aussi.
   if (type === 'error') {
