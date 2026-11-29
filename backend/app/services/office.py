@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import threading
+import time
 import zipfile
 from contextlib import contextmanager
 from io import BytesIO
@@ -89,7 +90,10 @@ def convert_to_pdf_bytes(file_bytes: bytes, ext: str,
         data = _lire_cache(cache_path)
         if data is not None:
             return data
-        data = _convertir(file_bytes, ext)
+        # Gros PPTX : chaque page est rangée dès que son paquet est converti,
+        # quelle que soit la route qui a lancé la conversion (`fiche_original`).
+        data = _convertir(file_bytes, ext,
+                          on_pages=lambda pages: _ranger_pages(file_hash, pages))
         tmp = f"{cache_path}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
             f.write(data)
@@ -111,7 +115,9 @@ DIAPOS_D_UN_COUP = 20
 DIAPOS_PAR_CONVERSION = 10
 
 
-def _convertir(file_bytes: bytes, ext: str) -> bytes:
+def _convertir(file_bytes: bytes, ext: str, on_pages=None) -> bytes:
+    """`on_pages(dict num -> PDF d'une page)` : appelé après chaque paquet
+    quand le deck est converti par paquets (plus de `DIAPOS_D_UN_COUP`)."""
     from engines.office import convert_to_pdf
     if ext != "pptx":
         return convert_to_pdf(file_bytes, ext)
@@ -124,7 +130,7 @@ def _convertir(file_bytes: bytes, ext: str) -> bytes:
         # la remplace par une page blanche.
         if nb <= 1 or _nb_pages(rendu) == nb:
             return rendu
-    return _pptx_par_diapos(file_bytes, convert_to_pdf)
+    return _pptx_par_diapos(file_bytes, convert_to_pdf, on_pages)
 
 
 def _nb_pages(pdf: bytes) -> int:
@@ -147,13 +153,16 @@ def _nb_diapos(file_bytes: bytes) -> int:
         return 0
 
 
-def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
+def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
     """Un PPTX converti `DIAPOS_PAR_CONVERSION` diapositives à la fois, puis
     réassemblé : le PDF du deck entier, sans son pic de mémoire.
 
     Une diapositive masquée, que LibreOffice n'exporte pas, est remplacée par
     une page blanche à sa place : la page n reste la diapositive n, comme dans
-    l'aperçu progressif."""
+    l'aperçu progressif.
+
+    `on_pages` reçoit, après chaque paquet, ses pages une à une (mêmes octets
+    de page que le PDF final) ; une erreur de sa part n'arrête rien."""
     import tempfile
     import fitz
     import engines
@@ -188,6 +197,10 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
                             raise ValueError(f"{lot.page_count} page(s) rendue(s) "
                                              f"pour {len(nums)} diapositive(s)")
                         blanches += [debut - 1 + i for i, m in enumerate(masquees) if m]
+                        if on_pages is not None:
+                            ref = (sortie[0].rect if sortie.page_count
+                                   else lot[0].rect if lot.page_count else None)
+                            _signaler_pages(on_pages, lot, debut, masquees, ref)
                         sortie.insert_pdf(lot)
                 if sortie.page_count == 0:
                     raise ValueError(f"aucune page rendue pour {total} diapositive(s)")
@@ -200,6 +213,28 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf) -> bytes:
                 return sortie.tobytes(garbage=3, deflate=True)
         finally:
             eng._cleanup_temp()
+
+
+def _signaler_pages(on_pages, lot, debut: int, masquees: list[bool], ref) -> None:
+    """Pages d'un paquet, une par fichier : diapositive `debut + i` ; une
+    masquée devient une page blanche au format `ref` (comme dans le PDF final)."""
+    import fitz
+    try:
+        pages: dict[int, bytes] = {}
+        j = 0
+        for i, masquee in enumerate(masquees):
+            with fitz.open() as une:
+                if masquee:
+                    if ref is None:
+                        continue
+                    une.new_page(width=ref.width, height=ref.height)
+                else:
+                    une.insert_pdf(lot, from_page=j, to_page=j)
+                    j += 1
+                pages[debut + i] = une.tobytes(garbage=3, deflate=True)
+        on_pages(pages)
+    except Exception as exc:   # l'aperçu page par page ne casse pas la conversion
+        logging.getLogger(__name__).warning("Pages de l'original non rangées : %s", exc)
 
 
 _RELATION = re.compile(rb"<Relationship\b[^>]*>")
@@ -481,3 +516,156 @@ def _verrou_fichier(file_hash: str):
             entree[1] -= 1
             if entree[1] == 0:
                 _verrous.pop(file_hash, None)
+
+
+# ── Original servi page par page (docs/etude-apercu-original-par-page.md) ────
+# Un gros PPTX met 40 à 110 s à se convertir, alors que son premier paquet de
+# 10 diapositives est prêt en ~10 s. Chaque page est donc rangée dans
+# `<empreinte>.pages/<n>.pdf` dès que son paquet est converti ; le lecteur lit
+# une fiche puis les pages prêtes, comme pour la traduction.
+
+_PAGE = re.compile(r"(\d+)\.pdf")
+_conversions: dict[str, threading.Thread] = {}   # empreinte -> conversion en cours
+_echecs: dict[str, float] = {}                   # empreinte -> heure de l'échec
+_conversions_mutex = threading.Lock()
+# Après un échec, on ne relance pas à chaque lecture de la fiche : le lecteur
+# retombe sur la conversion d'un bloc, qui dira l'erreur.
+_PAUSE_APRES_ECHEC = 60.0
+
+
+def dossier_pages(file_hash: str) -> str:
+    return os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pages")
+
+
+def _ranger_pages(file_hash: str, pages: dict[int, bytes]) -> None:
+    from app.services.progressive_preview import ecrire_atomiquement
+    dossier = dossier_pages(file_hash)
+    os.makedirs(dossier, exist_ok=True)
+    for num, octets in sorted(pages.items()):
+        ecrire_atomiquement(os.path.join(dossier, f"{num}.pdf"), octets)
+
+
+def versions_pages(dossier: str) -> dict[str, int]:
+    """Pages présentes dans `dossier` -> date d'écriture (ns)."""
+    versions = {}
+    try:
+        noms = os.listdir(dossier)
+    except OSError:
+        return versions
+    for nom in noms:
+        m = _PAGE.fullmatch(nom)
+        if not m:
+            continue
+        try:
+            versions[str(int(m.group(1)))] = os.stat(os.path.join(dossier, nom)).st_mtime_ns
+        except OSError:
+            continue
+    return versions
+
+
+def _decouper(pdf: bytes, file_hash: str, deja: set[int]) -> None:
+    """Range les pages du PDF entier qui manquent au dossier (PDF converti
+    avant cette tranche, ou dossier purgé)."""
+    import fitz
+    pages = {}
+    with fitz.open(stream=pdf, filetype="pdf") as doc:
+        for i in range(doc.page_count):
+            if i + 1 in deja:
+                continue
+            with fitz.open() as une:
+                une.insert_pdf(doc, from_page=i, to_page=i)
+                pages[i + 1] = une.tobytes(garbage=3, deflate=True)
+    _ranger_pages(file_hash, pages)
+
+
+def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
+    try:
+        pdf = convert_to_pdf_bytes(file_bytes, "pptx")
+        deja = {int(n) for n in versions_pages(dossier_pages(file_hash))}
+        if len(deja) < _nb_pages(pdf):
+            _decouper(pdf, file_hash, deja)
+        _echecs.pop(file_hash, None)
+    except Exception as exc:
+        _echecs[file_hash] = time.monotonic()
+        logging.getLogger(__name__).warning("Original page par page : %s", exc)
+    finally:
+        with _conversions_mutex:
+            if _conversions.get(file_hash) is threading.current_thread():
+                _conversions.pop(file_hash, None)
+
+
+def _lancer(file_bytes: bytes, file_hash: str) -> None:
+    """Une seule conversion par document, même si plusieurs lecteurs
+    demandent sa fiche en même temps."""
+    with _conversions_mutex:
+        en_cours = _conversions.get(file_hash)
+        if en_cours is not None and en_cours.is_alive():
+            return
+        echec = _echecs.get(file_hash)
+        if echec is not None and time.monotonic() - echec < _PAUSE_APRES_ECHEC:
+            return
+        t = threading.Thread(target=_convertir_en_pages, args=(file_bytes, file_hash),
+                             name=f"original-{file_hash[:8]}", daemon=True)
+        _conversions[file_hash] = t
+        t.start()
+
+
+def fiche_original(file_bytes: bytes, ext: str, file_hash: str | None = None) -> dict | None:
+    """Fiche de l'original servi page par page, au format de
+    `/partial/{job}/pages` ; lance la conversion si elle n'a pas lieu.
+
+    None : document servi d'un bloc (pas un PPTX, ou un deck assez petit pour
+    être converti d'un coup, déjà rapide). `echec` : la conversion a échoué,
+    le lecteur retombe sur la conversion d'un bloc."""
+    if ext != "pptx":
+        return None
+    total = _nb_diapos(file_bytes)
+    if total <= DIAPOS_D_UN_COUP:
+        return None
+    from app.services.progressive_preview import taille_diapositive
+    file_hash = file_hash or get_file_hash(file_bytes)
+    versions = versions_pages(dossier_pages(file_hash))
+    pretes = sorted(int(n) for n in versions if 1 <= int(n) <= total)
+    if len(pretes) < total:
+        _lancer(file_bytes, file_hash)
+    else:
+        try:   # servi = récent : la borne du cache efface d'abord les plus anciens
+            os.utime(os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pdf"))
+        except OSError:
+            pass
+    largeur, hauteur = taille_diapositive(BytesIO(file_bytes))
+    return {"total": total, "largeur": largeur, "hauteur": hauteur,
+            "pretes": pretes, "versions": {str(n): versions[str(n)] for n in pretes},
+            "filigranees": [], "empreinte": file_hash,
+            "echec": len(pretes) < total and file_hash in _echecs
+                     and file_hash not in _conversions}
+
+
+_empreintes: dict[tuple, str] = {}   # (chemin, mtime, taille) -> empreinte
+
+
+def empreinte_fichier(chemin: str, contenu: bytes | None = None) -> str:
+    """Empreinte d'un fichier stocké, sans le relire ni le rehacher à chaque
+    sondage du lecteur (toutes les 2 s, pour un deck de plusieurs Mo)."""
+    st = os.stat(chemin)
+    cle = (chemin, st.st_mtime_ns, st.st_size)
+    empreinte = _empreintes.get(cle)
+    if empreinte is None:
+        if contenu is None:
+            with open(chemin, "rb") as f:
+                contenu = f.read()
+        empreinte = get_file_hash(contenu)
+        if len(_empreintes) > 256:
+            _empreintes.clear()
+        _empreintes[cle] = empreinte
+    return empreinte
+
+
+def page_original(file_hash: str, n: int) -> bytes | None:
+    """PDF de la page `n` de l'original, None si elle n'est pas encore prête."""
+    chemin = os.path.join(dossier_pages(file_hash), f"{n}.pdf")
+    try:
+        with open(chemin, "rb") as f:
+            return f.read()
+    except OSError:
+        return None

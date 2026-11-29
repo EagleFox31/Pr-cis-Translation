@@ -54,7 +54,7 @@ interface DocumentLibraryProps {
   }) => void;
   onDelete: (id: string) => void | Promise<void>;
   onClearAll: () => void;
-  getOriginalBlob: (id: string, asPdf?: boolean) => Promise<Blob | undefined>;
+  getOriginalBlob: (id: string, asPdf?: boolean, ext?: string) => Promise<Blob | undefined>;
   /** Un paiement vient d'aboutir : la liste doit être relue (le `paid` du
    *  document a changé côté serveur). */
   onPaid?: () => void;
@@ -148,7 +148,7 @@ export default function DocumentLibrary({
       filename: doc.filename,
       ext: doc.ext,
       enCours: doc.status === 'translating',
-      source: getOriginalBlob(doc.id, true),
+      source: getOriginalBlob(doc.id, true, doc.ext),
     });
   }, [getOriginalBlob, onPreview]);
 

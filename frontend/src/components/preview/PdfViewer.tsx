@@ -264,18 +264,23 @@ export default function PdfViewer({
   // chaque nouvelle page traduite faisait clignoter toutes les autres.
   // Le traduit garde l'ancien document affiché pendant que le suivant s'ouvre ;
   // l'original, lui, change de document — on ne montre pas le précédent.
-  const docOrig = usePdfDoc(sourceFile, false);
-  // Aperçu servi page par page : c'est déjà un document pour le lecteur, qui
-  // ne télécharge que les pages demandées. Rien à ouvrir ni à fermer ici.
+  // Aperçu servi page par page (traduction, ou original d'une longue
+  // présentation) : c'est déjà un document pour le lecteur, qui ne télécharge
+  // que les pages demandées. Rien à ouvrir ni à fermer ici.
+  const origParPages = sourceFile instanceof ApercuPages ? sourceFile : null;
+  const docOrigEntier = usePdfDoc(origParPages ? null : sourceFile, false);
+  const docOrig = origParPages ?? docOrigEntier;
   const parPages = translatedBlob instanceof ApercuPages ? translatedBlob : null;
   const docTradEntier = usePdfDoc(parPages ? null : translatedBlob, true);
   const docTrad = parPages ?? docTradEntier;
   // Les voisines de la page affichée arrivent d'avance : tourner la page ne
   // fait pas attendre le réseau.
   useEffect(() => {
-    if (!parPages) return;
-    for (const n of [currentPage, currentPage + 1, currentPage - 1]) parPages.precharger(n);
-  }, [parPages, currentPage]);
+    for (const n of [currentPage, currentPage + 1, currentPage - 1]) {
+      parPages?.precharger(n);
+      origParPages?.precharger(n);
+    }
+  }, [parPages, origParPages, currentPage]);
   // Gabarit sans contenu : donne aux cadres le format du document (16:9 pour
   // une présentation, A4 sinon) avant l'arrivée du PDF — ou s'il n'arrive pas.
   const gabaritVide = useMemo(() => {

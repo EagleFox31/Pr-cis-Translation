@@ -15,7 +15,7 @@ import queue
 from typing import Literal
 
 from fastapi import (APIRouter, Depends, File, Form, Header, HTTPException,
-                     Request, UploadFile)
+                     Query, Request, UploadFile)
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
@@ -224,6 +224,60 @@ async def preview_pdf_endpoint(
         raise HTTPException(status_code=500, detail="La conversion du PDF a échoué. Vérifiez que le fichier est un PDF valide et non corrompu.")
 
     return Response(content=pdf_bytes, media_type="application/pdf")
+
+
+# Empreinte des dépôts déjà lus : le lecteur sonde la fiche toutes les 2 s et
+# demande chaque page ; relire et rehacher un deck de plusieurs Mo à chaque
+# fois serait inutile, le contenu d'un dépôt ne change pas.
+_empreintes_depots: dict[tuple[str, str], str] = {}
+
+
+def _fiche_du_depot(nom: str, contenu: bytes) -> tuple[dict, str | None]:
+    from app.services.office import fiche_original
+    ext = nom.split(".")[-1].lower() if "." in nom else ""
+    if ext != "pptx" or len(contenu) > MAX_FILE_SIZE:
+        return {"entier": True}, None
+    empreinte = get_file_hash(contenu)
+    fiche = fiche_original(contenu, ext, empreinte)
+    return (fiche if fiche is not None else {"entier": True}), empreinte
+
+
+@router.get("/api/preview/pages")
+async def preview_pages_fiche(upload_id: str = Query(...),
+                              x_api_key: str = Header(None),
+                              current_user: "User" = Depends(require_auth)):
+    """Fiche de l'aperçu d'un fichier déposé, servi page par page (gros PPTX),
+    comme `/api/documents/{id}/original/pages`. `{"entier": true}` : le client
+    convertit d'un bloc par `/api/preview/pdf`. 410 : dépôt expiré."""
+    verify_api_key(x_api_key)
+    nom, contenu = await _fichier_recu(None, upload_id, current_user)
+    fiche, empreinte = await run_in_threadpool(_fiche_du_depot, nom, contenu)
+    if empreinte:
+        if len(_empreintes_depots) > 256:
+            _empreintes_depots.clear()
+        _empreintes_depots[(upload_id, str(current_user.id))] = empreinte
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/preview/pages/{n}")
+async def preview_page(n: int, upload_id: str = Query(...),
+                       x_api_key: str = Header(None),
+                       current_user: "User" = Depends(require_auth)):
+    """PDF d'une page d'un fichier déposé, 404 tant qu'elle n'est pas prête."""
+    from app.services.office import page_original
+    verify_api_key(x_api_key)
+    empreinte = _empreintes_depots.get((upload_id, str(current_user.id)))
+    if empreinte is None:
+        nom, contenu = await _fichier_recu(None, upload_id, current_user)
+        _, empreinte = await run_in_threadpool(_fiche_du_depot, nom, contenu)
+        if empreinte is None:
+            raise HTTPException(status_code=404, detail="Page introuvable.")
+        _empreintes_depots[(upload_id, str(current_user.id))] = empreinte
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Cache-Control": "no-store"})
 
 
 async def _save_document_for_user(user: "User | None", db: "AsyncSession",

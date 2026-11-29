@@ -36,6 +36,7 @@ import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
 import { texteAvis } from '../lib/avis';
+import { SourcePages } from '../lib/apercuPages';
 
 
 export default function Home() {
@@ -360,7 +361,10 @@ export default function Home() {
       setSourceIsPdf(true);
       setSourceEnAttente(true);
       req.source.then((src) => {
-        if (fresh() && src) {
+        if (fresh() && src instanceof SourcePages) {
+          // Longue présentation : lue page par page par le lecteur.
+          setSelectedFile(new SourcePages(req.filename, src.chemin, src.requete, src.repli));
+        } else if (fresh() && src) {
           setSelectedFile(new File([src], req.filename, { type: 'application/pdf' }));
         } else if (fresh()) {
           setSourceManquante(true);
@@ -462,7 +466,7 @@ export default function Home() {
       handleLibraryPreview({
         docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
         enCours: doc.status === 'translating',
-        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true),
+        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true, doc.ext),
       });
     }
   }, [demande, documents, bibliothequeChargee, navigate, location.pathname, handleRetry, handleLibraryPreview, getOriginalBlob, t]);

@@ -149,6 +149,32 @@ export class ApercuPages extends Blob {
   }
 }
 
+/** Fiche de l'original servi page par page. `entier` : le serveur ne découpe
+ *  pas ce document (petit ou pas une présentation) ; `echec` : sa conversion
+ *  a échoué. Dans les deux cas, le lecteur prend le PDF entier. */
+export type FicheOriginal = FichePages & { entier?: boolean; echec?: boolean };
+
+/**
+ * Original d'un document enregistré, à lire page par page. Fichier vide : il
+ * ne porte que les adresses de sa fiche et de ses pages, et de quoi obtenir
+ * le PDF entier quand le serveur ne découpe pas ce document.
+ */
+export class SourcePages extends File {
+  constructor(
+    nom: string,
+    /** Route de la fiche ; une page est `${chemin}/${n}`. */
+    readonly chemin: string,
+    /** Paramètres ajoutés aux deux routes (`?upload_id=…`), ou rien. */
+    readonly requete: string,
+    readonly repli: () => Promise<Blob | undefined>,
+  ) {
+    super([], nom, { type: 'application/pdf' });
+  }
+
+  get urlFiche(): string { return this.chemin + this.requete; }
+  urlPage(n: number): string { return `${this.chemin}/${n}${this.requete}`; }
+}
+
 function memeFiche(a: FichePages, b: FichePages): boolean {
   const memes = (x: number[], y: number[]) => x.length === y.length && x.every((v, i) => v === y[i]);
   const memesTailles = (x?: [number, number][], y?: [number, number][]) =>

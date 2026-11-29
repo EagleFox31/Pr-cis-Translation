@@ -661,6 +661,56 @@ async def original_document(
     return Response(content=data, media_type=media)
 
 
+# ── GET /documents/{id}/original/pages ────────────────────────────────────────
+
+async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[str, str]:
+    """(chemin, extension) du fichier source, mêmes contrôles que /original."""
+    doc = await db.get(Document, doc_id)
+    if doc is None or doc.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    _exiger_acces(user, doc)
+    if not doc.original_path or not os.path.isfile(doc.original_path):
+        raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
+    return doc.original_path, os.path.splitext(doc.original_name)[1].lstrip(".").lower()
+
+
+def _fiche_du_fichier(chemin: str, ext: str) -> dict:
+    from app.services.office import empreinte_fichier, fiche_original
+    if ext != "pptx":
+        return {"entier": True}
+    data = _lire(chemin)
+    fiche = fiche_original(data, ext, empreinte_fichier(chemin, data))
+    return fiche if fiche is not None else {"entier": True}
+
+
+@router.get("/{doc_id}/original/pages")
+async def original_pages(doc_id: str, user: User = Depends(require_auth),
+                         db: AsyncSession = Depends(get_db)):
+    """Fiche de l'original servi page par page (gros PPTX) : un premier paquet
+    de diapositives s'affiche en ~10 s au lieu d'attendre toute la conversion
+    (40 à 110 s). Lance la conversion en arrière-plan. `{"entier": true}` :
+    document servi d'un bloc par `/original?as=pdf`."""
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    fiche = await run_in_threadpool(_fiche_du_fichier, chemin, ext)
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/{doc_id}/original/pages/{n}")
+async def original_page(doc_id: str, n: int, user: User = Depends(require_auth),
+                        db: AsyncSession = Depends(get_db)):
+    """PDF d'une page de l'original, 404 tant qu'elle n'est pas convertie."""
+    from app.services.office import empreinte_fichier, page_original
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    if ext != "pptx":
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return Response(content=data, media_type="application/pdf",
+                    headers={"Cache-Control": "no-store"})
+
+
 # ── GET /documents/{id}/preview ──────────────────────────────────────────────
 
 def _entetes_pages(job: dict | None, doc_id: str) -> dict[str, str]:

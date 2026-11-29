@@ -183,17 +183,35 @@ def _elaguer_dossiers_vides(racine: str) -> None:
 
 
 def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
-                    dossier: str = PREVIEW_CACHE_DIR) -> int:
+                    dossier: str = PREVIEW_CACHE_DIR,
+                    orphelins_apres: float = 3600.0) -> int:
     """Borne `_previews` : efface les conversions les moins récemment servies.
 
     Ce cache d'aperçus Office n'avait aucune purge. Une conversion effacée se
     refait (LibreOffice) à la prochaine demande : on perd du temps, jamais de
     donnée. Renvoie le nombre de fichiers effacés.
+
+    `<empreinte>.pdf` a pour compagnon `<empreinte>.pages/` (l'original servi
+    page par page) : compté et effacé avec lui. Un dossier de pages sans PDF
+    (conversion abandonnée) est effacé au bout de `orphelins_apres` secondes ;
+    plus tôt, sa conversion peut encore être en cours.
     """
+    import shutil
+    import time
     try:
         noms = os.listdir(dossier)
     except OSError:
         return 0
+
+    def taille_dossier(d: str) -> int:
+        total = 0
+        for n in os.listdir(d):
+            try:
+                total += os.stat(os.path.join(d, n)).st_size
+            except OSError:
+                pass
+        return total
+
     fichiers = []
     for n in noms:
         p = os.path.join(dossier, n)
@@ -202,10 +220,23 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
         except OSError:
             continue
         if os.path.isfile(p):
-            fichiers.append((st.st_mtime, st.st_size, p))
-    total = sum(t for _, t, _ in fichiers)
+            taille = st.st_size
+            compagnon = os.path.splitext(p)[0] + ".pages" if n.endswith(".pdf") else None
+            if compagnon and os.path.isdir(compagnon):
+                try:
+                    taille += taille_dossier(compagnon)
+                except OSError:
+                    pass
+            else:
+                compagnon = None
+            fichiers.append((st.st_mtime, taille, p, compagnon))
+        elif n.endswith(".pages") and os.path.isdir(p):
+            if (not os.path.isfile(p[:-len(".pages")] + ".pdf")
+                    and time.time() - st.st_mtime > orphelins_apres):
+                shutil.rmtree(p, ignore_errors=True)
+    total = sum(t for _, t, _, _ in fichiers)
     efface = 0
-    for _, taille, p in sorted(fichiers):    # plus ancien d'abord
+    for _, taille, p, compagnon in sorted(fichiers):    # plus ancien d'abord
         if total <= max_octets:
             break
         try:
@@ -213,7 +244,9 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
             total -= taille
             efface += 1
         except OSError:
-            pass
+            continue
+        if compagnon:
+            shutil.rmtree(compagnon, ignore_errors=True)
     return efface
 
 
