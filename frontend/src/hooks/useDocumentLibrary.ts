@@ -18,7 +18,17 @@ export async function signalerStockageRequis(res: Response): Promise<boolean> {
     return false;
   }
   showToast('error', i18n.t('library.storage_required'));
+  stockageSignale = true;
   return true;
+}
+
+let stockageSignale = false;
+/** Vrai si « stockage requis » a été affiché depuis le dernier appel : l'appelant
+ *  n'ajoute pas alors un second message d'erreur pour le même échec. */
+export function consommerSignalStockage(): boolean {
+  const v = stockageSignale;
+  stockageSignale = false;
+  return v;
 }
 
 /** Réponse de `/preview`. `pretes` / `etats` ne sont remplis que pour un

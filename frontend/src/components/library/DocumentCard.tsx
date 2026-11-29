@@ -20,12 +20,13 @@ import type { ReactNode } from 'react';
 import { motion } from 'motion/react';
 import { useTranslation } from 'react-i18next';
 import {
-  Eye, Download, Trash2, Lock, AlertTriangle, Loader2, RotateCcw, Languages, Flag, Pause, X, ScanText, Check,
+  Eye, Download, FileDown, Trash2, Lock, AlertTriangle, Loader2, RotateCcw, Languages, Flag, Pause, X, ScanText, Check,
   FileType2, FileText, Presentation, Sheet, File as FileIcon,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 import { STATUTS_REPRENABLES, type DocMeta } from '../../hooks/useDocumentLibrary';
+import { useActionDocument } from '../../hooks/useActionDocument';
 import type { StopMode } from '../../hooks/useStreamingTranslation';
 import { baseCode } from '../../lib/languages';
 import { formatDate, formatRelative, formatSize, percent } from '../../lib/format';
@@ -47,11 +48,13 @@ interface DocumentCardProps {
   doc: DocMeta;
   /** Le compte est en essai : le téléchargement dépend alors du document. */
   trial: boolean;
-  busy: boolean;
   onPreview: (doc: DocMeta) => void;
   onDownload: (doc: DocMeta) => void;
+  /** « Télécharger l'original » : même action que dans la barre de l'aperçu. */
+  onDownloadOriginal?: (doc: DocMeta) => void;
   onDelete: (id: string) => void;
-  onRetry?: (doc: DocMeta) => void;
+  /** Reprendre / Réessayer ; la carte réserve le document le temps de l'appel. */
+  onRetry?: (doc: DocMeta) => void | Promise<void>;
   /** « Traduire à nouveau » : relance depuis l'original, langue au choix. */
   onRetranslate?: (doc: DocMeta) => void;
   onStop?: (doc: DocMeta, mode: StopMode) => Promise<void>;
@@ -71,12 +74,18 @@ function scinder(nom: string): [string, string] {
 }
 
 export default function DocumentCard({
-  doc, trial, busy, onPreview, onDownload, onDelete, onRetry, onRetranslate, onStop,
+  doc, trial, onPreview, onDownload, onDownloadOriginal, onDelete, onRetry, onRetranslate, onStop,
   selection, archiveActive, onArchive,
 }: DocumentCardProps) {
   const { t, i18n } = useTranslation();
   // Arrêt demandé : il prend effet après la page en cours, d'où l'attente.
   const [arret, setArret] = useState<StopMode | null>(null);
+  // Une action en cours sur ce document (téléchargement, reprise…), partagée
+  // avec l'aperçu et les fenêtres : même document, même état partout. L'arrêt
+  // a son propre affichage (`arret`) et ne bloque pas l'ouverture.
+  const { action, lancer } = useActionDocument(doc.id);
+  const busy = action !== null && action !== 'arret';
+  const libelleOccupe = action === 'reprise' ? t('common.resuming') : t('common.preparing');
 
   const enCours = doc.status === 'translating';
   // Arrêté (serveur coupé, pause, annulation) : même place et même lien
@@ -102,8 +111,12 @@ export default function DocumentCard({
   const demanderArret = (mode: StopMode) => {
     if (!onStop) return;
     setArret(mode);
-    onStop(doc, mode).catch(() => setArret(null));
+    // Document déjà occupé (ou arrêt refusé) : la demande retombe, le menu revient.
+    lancer('arret', async () => { await onStop(doc, mode); return true; })
+      .then((ok) => { if (!ok) setArret(null); })
+      .catch(() => setArret(null));
   };
+  const reprendre = () => { void lancer('reprise', async () => { await onRetry?.(doc); }); };
 
   const Icone = EXT_ICONS[doc.ext] ?? FileIcon;
   const nomFormat = doc.ext === 'txt' ? t('library.ext_text') : (EXT_NOMS[doc.ext] ?? doc.ext.toUpperCase());
@@ -117,7 +130,7 @@ export default function DocumentCard({
       rapide = {
         label: t(arrete ? 'library.resume' : 'library.retry'),
         icon: <RotateCcw size={14} strokeWidth={2} aria-hidden="true" />,
-        onClick: () => onRetry(doc),
+        onClick: reprendre,
       };
     } else if (termine && verrouille) {
       rapide = {
@@ -135,7 +148,7 @@ export default function DocumentCard({
     entrees.push({ key: 'supprimer', label: t('library.delete'), icon: icone(Trash2), danger: true, apres: 'ligne', onSelect: () => onDelete(doc.id) });
   } else {
     if (arrete && onRetry) {
-      entrees.push({ key: 'reprendre', label: t('library.resume'), icon: icone(RotateCcw), onSelect: () => onRetry(doc) });
+      entrees.push({ key: 'reprendre', label: t('library.resume'), icon: icone(RotateCcw), onSelect: reprendre });
     }
     // Pas d'« Aperçu » pendant la traduction.
     if (apercuPossible && !enCours) {
@@ -143,6 +156,9 @@ export default function DocumentCard({
     }
     if (termine && !verrouille) {
       entrees.push({ key: 'telecharger', label: t('library.download'), icon: icone(Download), onSelect: () => onDownload(doc) });
+    }
+    if (onDownloadOriginal) {
+      entrees.push({ key: 'original', label: t('library.download_original'), icon: icone(FileDown), onSelect: () => onDownloadOriginal(doc) });
     }
     if (termine && onRetranslate) {
       entrees.push({ key: 'retraduire', label: t('library.retranslate'), icon: icone(Languages), apres: 'fenetre', onSelect: () => onRetranslate(doc) });
@@ -319,23 +335,23 @@ export default function DocumentCard({
           )}
         </span>
       </button>
-      <span className="sr-only" role="status">{annonceVive}</span>
+      <span className="sr-only" role="status">{busy ? t('common.preparing_status') : annonceVive}</span>
 
       {!selection && <div className="acts">
         {rapide && (
           <button type="button" className="pill" title={rapide.title}
-            disabled={busy} onClick={rapide.onClick}>
+            disabled={busy} aria-busy={busy || undefined} onClick={rapide.onClick}>
             {busy
               ? <Loader2 size={14} strokeWidth={2.4} className="ui-spin" aria-hidden="true" />
               : rapide.icon}
-            {rapide.label}
+            {busy ? libelleOccupe : rapide.label}
           </button>
         )}
         {!rapide && termine && !archive && !verrouille && (
           <button type="button" className="iconbtn hov dl"
             aria-label={t('library.download_named', { name: doc.filename })}
             title={t('library.download')}
-            disabled={busy} onClick={() => onDownload(doc)}>
+            disabled={busy} aria-busy={busy || undefined} onClick={() => onDownload(doc)}>
             {busy
               ? <Loader2 size={18} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
               : <Download size={18} strokeWidth={2} aria-hidden="true" />}

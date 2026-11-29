@@ -20,7 +20,7 @@ from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import TRANSLATIONS_DIR, logger
-from app.services import avis_document, beta, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage
+from app.services import avis_document, beta, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage, vol_unique
 from app.services.beta_meter import BetaCost
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
@@ -528,14 +528,17 @@ async def download_document(
             # ne sont pas la traduction que le client a payée.
             return _garder_pages(data, livrables) if ext == "pdf" else data
         if ext == "pdf":
-            cached = render_cache.cache_valid(trad)
-            if cached:
-                with open(cached, "rb") as f:
-                    return f.read()
-            marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
-            data = _render_or_404(doc, ext, trad=trad)
-            render_cache.store_render(data, trad, marque, avant)
-            return data
+            # Sous le verrou du document, comme `_rendu_pdf_complet` : un aperçu
+            # qui construit le même rendu au même moment laisse son cache.
+            with render_cache.build_lock(trad):
+                cached = render_cache.cache_valid(trad)
+                if cached:
+                    with open(cached, "rb") as f:
+                        return f.read()
+                marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
+                data = _render_or_404(doc, ext, trad=trad)
+                render_cache.store_render(data, trad, marque, avant)
+                return data
         # Format natif non-PDF : jamais le cache d'aperçu.
         return _render_or_404(doc, ext, trad=trad)
 
@@ -545,17 +548,26 @@ async def download_document(
         livrables = set(livrables) - retirer
         if not livrables:
             raise HTTPException(status_code=402, detail="Aucune page payée à livrer.")
-    data = await run_in_threadpool(_build)
-    if retirer and livrables is None and ext == "docx":
-        data = await run_in_threadpool(_sans_pages_retirees, data, trad, retirer)
-        ext = "pdf"
-    elif retirer and livrables is None and ext == "pptx":
-        data = await run_in_threadpool(_sans_diapositives, data, retirer)
-    elif ext == "pdf" and livrables is None:
-        # Une seule coupe, numéros de l'original : couper en deux fois
-        # décalerait les numéros de la seconde.
-        data = await run_in_threadpool(_sans_pages_retirees, data, trad,
-                                       retirer)
+    def _fabriquer() -> tuple[bytes, str]:
+        """Fichier final et son extension : rendu, puis retrait des pages libres."""
+        data = _build()
+        sortie = ext
+        if retirer and livrables is None and ext == "docx":
+            data = _sans_pages_retirees(data, trad, retirer)
+            sortie = "pdf"
+        elif retirer and livrables is None and ext == "pptx":
+            data = _sans_diapositives(data, retirer)
+        elif ext == "pdf" and livrables is None:
+            # Une seule coupe, numéros de l'original : couper en deux fois
+            # décalerait les numéros de la seconde.
+            data = _sans_pages_retirees(data, trad, retirer)
+        return data, sortie
+
+    # Demandes identiques et simultanées (double clic, deux onglets) : un seul
+    # calcul, partagé. La clé couvre tout ce qui change le fichier livré.
+    cle = ("telechargement", doc.id, trad, ext, tuple(sorted(retirer)),
+           None if livrables is None else tuple(sorted(livrables)))
+    data, ext = await run_in_threadpool(vol_unique.partager, cle, _fabriquer)
     base = os.path.splitext(doc.original_name)[0]
     partiel = arret or bool(retirer)
     dl_name = f"{base}_TRADUIT{'_PARTIEL' if partiel else ''}.{ext}"

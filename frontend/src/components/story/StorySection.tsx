@@ -97,6 +97,9 @@ interface StorySectionProps {
   onPageChange: (p: number) => void;
   onDownload: () => void;
   onDownloadOriginal?: () => void;
+  /** Documents sur lesquels les actions de la barre se réservent (état partagé avec la bibliothèque). */
+  actionDocId?: string | null;
+  actionOriginalId?: string | null;
   onRetranslate?: () => void;
   onPagesLoaded: (n: number) => void;
   onLibraryOpen?: () => void;
@@ -158,6 +161,8 @@ export default function StorySection({
   onPageChange,
   onDownload,
   onDownloadOriginal,
+  actionDocId,
+  actionOriginalId,
   onRetranslate,
   onPagesLoaded,
   onLibraryOpen,
@@ -511,6 +516,8 @@ export default function StorySection({
                     onBack={onBack}
                     onDownload={onDownload}
                     onDownloadOriginal={onDownloadOriginal}
+                    actionDocId={actionDocId}
+                    actionOriginalId={actionOriginalId}
                     onRetranslate={onRetranslate}
                     onToggleFocus={onToggleFocus}
                     onStop={onStop}

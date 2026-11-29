@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 
 import type { StopMode } from '../../hooks/useStreamingTranslation';
+import { useActionDocument } from '../../hooks/useActionDocument';
 
 import { baseCode } from '../../lib/languages';
 import ProgressBar from '../ui/ProgressBar';
@@ -57,6 +58,10 @@ interface ViewerToolbarProps {
   /** Admin regardant le document d'un client : en garder une copie à son nom. */
   onCopy?: () => void;
   copyBusy?: boolean;
+  /** Document de la traduction affichée : son état d'action est partagé avec la bibliothèque. */
+  actionDocId?: string | null;
+  /** Document dont on télécharge l'original (peut différer : traduction lancée depuis un autre). */
+  actionOriginalId?: string | null;
 }
 
 export default function ViewerToolbar({
@@ -85,8 +90,16 @@ export default function ViewerToolbar({
   demarrage = false,
   onCopy,
   copyBusy = false,
+  actionDocId = null,
+  actionOriginalId = null,
 }: ViewerToolbarProps) {
   const { t } = useTranslation();
+  // Même état que les cartes du document : un téléchargement lancé d'un côté
+  // se voit de l'autre, un second clic est ignoré.
+  const { action: actionTrad, lancer } = useActionDocument(actionDocId);
+  const { action: actionOrig } = useActionDocument(actionOriginalId);
+  const tradOccupee = actionTrad !== null && actionTrad !== 'arret';
+  const origOccupe = actionOrig !== null && actionOrig !== 'arret';
   // Arrêt demandé : le serveur finit d'abord la page en cours, ce qui peut
   // prendre quelques secondes. On le dit, et on bloque un second clic.
   const [arret, setArret] = useState<StopMode | null>(null);
@@ -94,7 +107,9 @@ export default function ViewerToolbar({
   const demanderArret = (mode: StopMode) => {
     if (!onStop || arret) return;
     setArret(mode);
-    onStop(mode).catch(() => setArret(null));
+    lancer('arret', async () => { await onStop(mode); return true; })
+      .then((ok) => { if (!ok) setArret(null); })
+      .catch(() => setArret(null));
   };
 
   // Annuler est définitif : un premier clic ne fait que demander confirmation.
@@ -400,11 +415,17 @@ export default function ViewerToolbar({
         <button
           onClick={onDownloadOriginal}
           className="tb-btn ghost"
+          disabled={origOccupe}
+          aria-busy={origOccupe || undefined}
           aria-label={t('viewer.download_original', 'Télécharger l’original')}
-          title={t('viewer.download_original', 'Télécharger l’original')}
-          style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+          title={origOccupe ? t('common.preparing') : t('viewer.download_original', 'Télécharger l’original')}
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px' }}
         >
-          <FileDown size={15} strokeWidth={2.2} />
+          {origOccupe
+            ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
+            : <FileDown size={15} strokeWidth={2.2} />}
+          {origOccupe && <span className="docbar-libelle" aria-hidden="true">{t('common.preparing')}</span>}
+          <span className="sr-only" aria-live="polite">{origOccupe ? t('common.preparing_status') : ''}</span>
         </button>
       )}
 
@@ -414,12 +435,15 @@ export default function ViewerToolbar({
       <button
         onClick={onDownload}
         className="tb-btn ghost"
-        disabled={!canDownload}
+        disabled={!canDownload || tradOccupee}
+        aria-busy={tradOccupee || undefined}
         aria-label={t('viewer.download', 'Télécharger la traduction')}
         title={
-          canDownload
-            ? t('viewer.download', 'Télécharger la traduction')
-            : t('viewer.download_wait', 'Disponible à la fin de la traduction')
+          tradOccupee
+            ? t('common.preparing')
+            : canDownload
+              ? t('viewer.download', 'Télécharger la traduction')
+              : t('viewer.download_wait', 'Disponible à la fin de la traduction')
         }
         style={{
           display: 'flex', alignItems: 'center', gap: '6px',
@@ -427,7 +451,11 @@ export default function ViewerToolbar({
           cursor: canDownload ? 'pointer' : 'not-allowed',
         }}
       >
-        <Download size={15} strokeWidth={2.2} />
+        {tradOccupee
+          ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
+          : <Download size={15} strokeWidth={2.2} />}
+        {tradOccupee && <span className="docbar-libelle" aria-hidden="true">{t('common.preparing')}</span>}
+        <span className="sr-only" aria-live="polite">{tradOccupee ? t('common.preparing_status') : ''}</span>
       </button>
     </div>
   );

@@ -31,6 +31,7 @@ import DocumentCard from './DocumentCard';
 import NouveautesLigne from './NouveautesLigne';
 import RowMenu from './RowMenu';
 import { useTelechargementLibres } from './TelechargementLibres';
+import { telechargerOriginal } from '../../lib/telechargerOriginal';
 
 interface DocumentLibraryProps {
   isOpen: boolean;
@@ -61,7 +62,7 @@ interface DocumentLibraryProps {
    *  document a changé côté serveur). */
   onPaid?: () => void;
   /** Relance la traduction d'un document en erreur. */
-  onRetry?: (doc: DocMeta) => void;
+  onRetry?: (doc: DocMeta) => void | Promise<void>;
   /** « Traduire à nouveau » un document terminé. */
   onRetranslate?: (doc: DocMeta) => void;
   /** Pause / Annuler une traduction en cours. */
@@ -88,7 +89,6 @@ export default function DocumentLibrary({
   // ne peut pas tenir.
   const trial = isTrialFor(user);
 
-  const [loadingId, setLoadingId] = useState<string | null>(null);
   const [requete, setRequete] = useState('');
   // Archivé dont l'explication est dépliée sous la ligne (un seul à la fois).
   const [archiveOuverte, setArchiveOuverte] = useState<string | null>(null);
@@ -161,15 +161,24 @@ export default function DocumentLibrary({
 
   // Même chemin pour tous les documents : le serveur dit ce qui est payé, la
   // fenêtre partagée explique le reste (aucun accès décidé ici).
-  const { telecharger: telechargerLibres, fenetre: fenetreLibres } = useTelechargementLibres({
+  const { telechargerTraduction, fenetre: fenetreLibres } = useTelechargementLibres({
     onChange: onPaid,
     versTarifs: trial ? versForfaits : undefined,
   });
 
-  const handleDownload = useCallback(async (doc: DocMeta) => {
-    setLoadingId(doc.id);
-    try { await telechargerLibres(doc.id, doc.filename); } finally { setLoadingId(null); }
-  }, [telechargerLibres]);
+  // Le document est réservé par le hook : toutes les cartes et l'aperçu montrent le même état.
+  const handleDownload = useCallback(
+    async (doc: DocMeta) => { await telechargerTraduction(doc.id, doc.filename); },
+    [telechargerTraduction],
+  );
+
+  // Même action et même état que le bouton de la barre de l'aperçu.
+  const handleDownloadOriginal = useCallback(async (doc: DocMeta) => {
+    await telechargerOriginal(doc.id, async () => {
+      const blob = await getOriginalBlob(doc.id);
+      return blob ? { blob, nom: doc.originalName } : undefined;
+    });
+  }, [getOriginalBlob]);
 
   const q = requete.trim().toLowerCase();
   const visibles = useMemo(
@@ -295,9 +304,9 @@ export default function DocumentLibrary({
                     key={doc.id}
                     doc={doc}
                     trial={trial}
-                    busy={loadingId === doc.id}
                     onPreview={handlePreview}
                     onDownload={handleDownload}
+                    onDownloadOriginal={handleDownloadOriginal}
                     onDelete={onDelete}
                     onRetry={onRetry}
                     onRetranslate={onRetranslate}

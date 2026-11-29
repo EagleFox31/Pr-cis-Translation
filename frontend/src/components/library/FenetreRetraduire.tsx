@@ -8,19 +8,24 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import type { DocMeta } from '../../hooks/useDocumentLibrary';
+import { useActionDocument } from '../../hooks/useActionDocument';
 import LanguagePicker from '../upload/LanguagePicker';
 import Button from '../ui/Button';
 import '../nouveautes/modal.css';
 
 export default function FenetreRetraduire({ doc, onConfirm, onClose }: {
   doc: DocMeta;
-  onConfirm: (targetLang: string) => void;
+  /** La fenêtre reste ouverte tant que la relance n'est pas partie (le parent la ferme). */
+  onConfirm: (targetLang: string) => void | Promise<void>;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const uid = useId();
   const boite = useRef<HTMLDivElement>(null);
   const [langue, setLangue] = useState(doc.targetLang);
+  // Même état que la carte du document : le bouton tourne, un second clic est ignoré.
+  const { action } = useActionDocument(doc.id);
+  const occupe = action !== null;
 
   useEffect(() => {
     boite.current?.querySelector<HTMLButtonElement>('.ui-btn:last-of-type')?.focus();
@@ -60,7 +65,10 @@ export default function FenetreRetraduire({ doc, onConfirm, onClose }: {
         </div>
         <div className="tl-fenetre__actions">
           <Button variant="secondary" onClick={onClose}>{t('retranslate.cancel')}</Button>
-          <Button onClick={() => onConfirm(langue)}>{t('retranslate.confirm')}</Button>
+          <Button onClick={() => { void onConfirm(langue); }} disabled={occupe}
+            loading={action === 'retraduction'} loadingLabel={t('common.preparing')}>
+            {t('retranslate.confirm')}
+          </Button>
         </div>
       </div>
     </>,

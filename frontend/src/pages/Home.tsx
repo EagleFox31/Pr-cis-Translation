@@ -19,6 +19,9 @@ import { showToast } from '../components/ui/Toast';
 import PaymentModal from '../components/payment/LazyPaymentModal';
 import { useTelechargementLibres } from '../components/library/TelechargementLibres';
 import FenetreRetraduire from '../components/library/FenetreRetraduire';
+import { lancerAction } from '../hooks/useActionDocument';
+import { telechargerFichier } from '../lib/telechargerFichier';
+import { telechargerOriginal } from '../lib/telechargerOriginal';
 import DocumentLibrary from '../components/library/DocumentLibrary';
 import { useAuth } from '../contexts/AuthContext';
 import { useDocumentLibrary, STATUTS_REPRENABLES, type DocMeta } from '../hooks/useDocumentLibrary';
@@ -393,7 +396,7 @@ export default function Home() {
   // déposé côté serveur (même dépôt qu'un fichier choisi à l'écran), il ne
   // descend plus dans le navigateur pour être renvoyé.
   const lancerDepuisDocument = useCallback(
-    async (doc: DocMeta, reprise: boolean, targetLang?: string) => {
+    async (doc: DocMeta, reprise: boolean, targetLang?: string): Promise<boolean> => {
       let file: File;
       try {
         file = await deposerDocument(doc.id, doc.originalName);
@@ -401,7 +404,7 @@ export default function Home() {
         // Original absent du serveur (404, 410) ou dépôt impossible : le
         // fichier doit être renvoyé.
         showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
-        return;
+        return false;
       }
       // Mêmes réglages qu'au départ : ce sont eux qui retrouvent les pages
       // déjà traduites (sinon tout repart de zéro, et à un autre prix).
@@ -431,12 +434,17 @@ export default function Home() {
         // pour un nouveau dépôt.
         handleStartTranslate({ ...reglages, targetLang: targetLang ?? doc.targetLang, images: false });
       }
+      return true;
     },
     [deleteDocument, handleStartTranslate, t],
   );
 
+  // Reprendre / Réessayer : le document est réservé le temps du dépôt de
+  // l'original ; un second clic est ignoré, la carte affiche « Reprise… ».
   const handleRetry = useCallback(
-    (doc: DocMeta) => lancerDepuisDocument(doc, true),
+    async (doc: DocMeta) => {
+      await lancerAction(doc.id, 'reprise', () => lancerDepuisDocument(doc, true));
+    },
     [lancerDepuisDocument],
   );
 
@@ -446,8 +454,10 @@ export default function Home() {
   const [aRetraduire, setARetraduire] = useState<DocMeta | null>(null);
   const handleRetranslate = useCallback(
     async (doc: DocMeta, targetLang: string) => {
-      setARetraduire(null);
-      await lancerDepuisDocument(doc, false, targetLang);
+      // La fenêtre reste ouverte (bouton en chargement) jusqu'au départ de la
+      // relance ; un échec la laisse ouverte, le bouton redevient disponible.
+      const partie = await lancerAction(doc.id, 'retraduction', () => lancerDepuisDocument(doc, false, targetLang));
+      if (partie) setARetraduire((courant) => (courant?.id === doc.id ? null : courant));
     },
     [lancerDepuisDocument],
   );
@@ -699,7 +709,7 @@ export default function Home() {
   const versTarifsRef = useRef<() => void>(() => {});
   const versTarifs = useCallback(() => versTarifsRef.current(), []);
   const {
-    telecharger: telechargerLibres, acheterLibres, fenetre: fenetreLibres,
+    telechargerTraduction, acheterLibres, fenetre: fenetreLibres,
   } = useTelechargementLibres({
     onChange: rafraichirSolde,
     onRegle: noterReglement,
@@ -730,8 +740,10 @@ export default function Home() {
 
   const handleDownload = useCallback(async () => {
     if (adminDoc) {
-      const { ok } = await downloadAdminDocument(adminDoc.docId, 'translated', translatedFilename || adminDoc.nom).catch(() => ({ ok: false }));
-      if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      await lancerAction(adminDoc.docId, 'telechargement', async () => {
+        const { ok } = await downloadAdminDocument(adminDoc.docId, 'translated', translatedFilename || adminDoc.nom).catch(() => ({ ok: false }));
+        if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      });
       return;
     }
     // Le document est en bibliothèque : on redemande le rendu au serveur. Le
@@ -743,25 +755,19 @@ export default function Home() {
     // Le hook signale lui-même un échec : pas de repli sur le blob local, qui
     // contiendrait les pages non payées.
     if (id && user && translatedFilename) {
-      await telechargerLibres(id, translatedFilename);
+      await telechargerTraduction(id, translatedFilename);
       return;
     }
     // Visiteur sans compte en essai : le serveur ne peut rien lui remettre ;
     // le blob local contiendrait les pages voilées.
     if (isTrialMode) { versTarifs(); return; }
-    const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
-    const blob = frais ?? stream.result?.blob ?? translatedBlob;
-    if (blob && translatedFilename) {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = translatedFilename;
-      document.body.appendChild(a);
-      a.click();
-      URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-    }
-  }, [adminDoc, libraryDocId, stream.documentId, stream.result, translatedBlob, translatedFilename, getBlob, t, user, telechargerLibres, isTrialMode, versTarifs]);
+    const remettre = async () => {
+      const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
+      const blob = frais ?? stream.result?.blob ?? translatedBlob;
+      if (blob && translatedFilename) telechargerFichier(blob, translatedFilename);
+    };
+    if (id) await lancerAction(id, 'telechargement', remettre); else await remettre();
+  }, [adminDoc, libraryDocId, stream.documentId, stream.result, translatedBlob, translatedFilename, getBlob, t, user, telechargerTraduction, isTrialMode, versTarifs]);
 
   // ---- Pause / Annuler ----
   // Traduction lancée ici : le flux connaît le job. Document rouvert depuis la
@@ -990,32 +996,24 @@ export default function Home() {
   // le fichier local, déjà en main.
   const handleDownloadOriginal = useCallback(async () => {
     if (adminDoc) {
-      const { ok } = await downloadAdminDocument(adminDoc.docId, 'original', adminDoc.nom).catch(() => ({ ok: false }));
-      if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      await lancerAction(adminDoc.docId, 'original', async () => {
+        const { ok } = await downloadAdminDocument(adminDoc.docId, 'original', adminDoc.nom).catch(() => ({ ok: false }));
+        if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      });
       return;
     }
-    let blob: Blob | undefined;
-    let name = selectedFile?.name ?? 'document';
-    if (libraryDocId) {
-      blob = await getOriginalBlob(libraryDocId);
-      name = documents.find((d) => d.id === libraryDocId)?.originalName ?? name;
-    } else if (docSourceId) {
-      // Traduction lancée depuis la bibliothèque : le panneau gauche n'a que la
-      // conversion PDF, l'original est celui du serveur.
-      blob = await getOriginalBlob(docSourceId);
-      name = documents.find((d) => d.id === docSourceId)?.originalName ?? name;
-    } else {
-      blob = selectedFile ?? undefined;
-    }
-    if (!blob) return;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    URL.revokeObjectURL(url);
-    document.body.removeChild(a);
+    // Traduction lancée depuis la bibliothèque : le panneau gauche n'a que la
+    // conversion PDF, l'original est celui du serveur.
+    const idServeur = libraryDocId ?? docSourceId;
+    await telechargerOriginal(idServeur, async () => {
+      const nomLocal = selectedFile?.name ?? 'document';
+      if (idServeur) {
+        const blob = await getOriginalBlob(idServeur);
+        const nom = documents.find((d) => d.id === idServeur)?.originalName ?? nomLocal;
+        return blob ? { blob, nom } : undefined;
+      }
+      return selectedFile ? { blob: selectedFile, nom: nomLocal } : undefined;
+    });
   }, [adminDoc, libraryDocId, docSourceId, selectedFile, documents, getOriginalBlob, t]);
 
   // Aperçu du panneau « traduit » : blob final si dispo, sinon PDF partiel
@@ -1224,6 +1222,8 @@ export default function Home() {
           onPageChange={setCurrentPage}
           onDownload={handleDownload}
           onDownloadOriginal={selectedFile || docSourceId || adminDoc ? handleDownloadOriginal : undefined}
+          actionDocId={adminDoc?.docId ?? docCourant ?? null}
+          actionOriginalId={adminDoc?.docId ?? libraryDocId ?? docSourceId ?? null}
           onRetranslate={docRetraduisible ? () => setARetraduire(docRetraduisible) : undefined}
           onPagesLoaded={setNumPages}
           onLibraryOpen={() => setShowLibrary(true)}
