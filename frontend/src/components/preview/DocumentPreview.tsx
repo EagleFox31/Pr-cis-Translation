@@ -131,6 +131,7 @@ export default function DocumentPreview({
   if (error) {
     return (
       <div
+        role="alert"
         style={{
           display: 'flex',
           flexDirection: 'column',

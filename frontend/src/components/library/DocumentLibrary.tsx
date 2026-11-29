@@ -332,7 +332,7 @@ export default function DocumentLibrary({
                   {t('library.archive_note_link')}
                 </a>
               </span>
-              <button type="button" className="archive-float__x" aria-label={t('library.cancel')}
+              <button type="button" className="archive-float__x" aria-label={t('common.close')}
                 onClick={() => { setBulleRetenue(false); setArchiveOuverte(null); }}>
                 <X size={15} strokeWidth={2} aria-hidden="true" />
               </button>

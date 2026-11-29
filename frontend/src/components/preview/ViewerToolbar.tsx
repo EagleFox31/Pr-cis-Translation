@@ -404,9 +404,10 @@ export default function ViewerToolbar({
           className="tb-btn ghost"
           aria-label={t('library.retranslate')}
           title={t('library.retranslate')}
-          style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px' }}
         >
-          <Languages size={15} strokeWidth={2.2} />
+          <Languages size={15} strokeWidth={2.2} aria-hidden="true" />
+          <span className="docbar-texte" aria-hidden="true">{t('library.retranslate')}</span>
         </button>
       )}
 
@@ -455,7 +456,9 @@ export default function ViewerToolbar({
         {tradOccupee
           ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
           : <Download size={15} strokeWidth={2.2} />}
-        {tradOccupee && <span className="docbar-libelle" aria-hidden="true">{t('common.preparing')}</span>}
+        <span className="docbar-texte" aria-hidden="true">
+          {tradOccupee ? t('common.preparing') : t('viewer.download_short')}
+        </span>
         <span className="sr-only" aria-live="polite">{tradOccupee ? t('common.preparing_status') : ''}</span>
       </button>
     </div>
@@ -496,6 +499,7 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
         onClick={() => onPageChange(Math.max(1, currentPage - 1))}
         disabled={currentPage <= 1}
         aria-label={t('viewer.prev_page', 'Page précédente')}
+        title={t('viewer.prev_page', 'Page précédente')}
       >
         <ChevronLeft size={14} strokeWidth={2.4} />
       </button>
@@ -539,6 +543,7 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
         onClick={() => onPageChange(Math.min(numPages, currentPage + 1))}
         disabled={currentPage >= numPages}
         aria-label={t('viewer.next_page', 'Page suivante')}
+        title={t('viewer.next_page', 'Page suivante')}
       >
         <ChevronRight size={14} strokeWidth={2.4} />
       </button>

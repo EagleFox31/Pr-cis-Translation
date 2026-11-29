@@ -2414,7 +2414,8 @@ input.pg-num-champ::-webkit-outer-spin-button,input.pg-num-champ::-webkit-inner-
 .pg-num{font-size:12px;color:var(--color-text-secondary);padding:0 8px;min-width:36px;text-align:center}
 .body{flex:1;display:flex;overflow:hidden}
 .sidebar{width:96px;background:var(--color-background-secondary);border-right:0.5px solid var(--color-border-tertiary);padding:12px 8px;display:flex;flex-direction:column;align-items:center;gap:10px;overflow-y:auto;flex-shrink:0}
-.thumb{width:76px;display:flex;flex-direction:column;align-items:center;gap:5px;cursor:pointer}
+.thumb{width:76px;display:flex;flex-direction:column;align-items:center;gap:5px;cursor:pointer;background:none;border:0;padding:0;font:inherit;color:inherit}
+.thumb:focus-visible{outline:2px solid #2563eb;outline-offset:2px}
 .thumb-frame{width:76px;height:104px;background:var(--color-background-primary);border:1.5px solid #2563eb;border-radius:5px;padding:6px 5px;display:flex;flex-direction:column;gap:2px}
 .tl{height:2.5px;border-radius:2px;background:var(--color-border-primary)}
 .tl.accent{background:#2563eb;height:1.5px}
@@ -2458,6 +2459,8 @@ div.docimg-bar:hover{background:transparent}
 .stop-confirm .tb-btn.danger{color:var(--red-700,#b91c1c)}
 .stop-confirm .tb-btn.danger:hover{background:var(--red-50,#fef2f2)}
 .stop-confirm .tb-btn:focus-visible{outline:2px solid var(--blue,#2563eb);outline-offset:2px}
+/* Libellé des boutons Télécharger / Traduire à nouveau : visible dès 640 px. */
+@media (max-width: 639px) { .docbar-texte { display: none; } }
 .docbar{height:44px;background:var(--color-background-primary);border-bottom:0.5px solid var(--color-border-tertiary);display:flex;align-items:center;padding:0 14px;gap:8px;flex-shrink:0}
 .toggle{display:flex;background:var(--color-background-secondary);border-radius:var(--border-radius-md);padding:3px;height:32px;gap:2px}
 .tgl-btn{border:none;border-radius:6px;padding:0 12px;height:26px;font-size:12px;font-family:var(--font-sans);cursor:pointer;background:transparent;color:var(--color-text-secondary);transition:all 0.12s}
@@ -3454,6 +3457,9 @@ html.preview-active .scroll {
 .option--inactive { cursor: not-allowed; opacity: .6; }
 .option--compacte { position: relative; align-items: center; padding: 6px 8px; }
 .option--compacte .option__case { margin-top: 0; }
+
+/* Champ « Pages à traduire » : le contour reste visible au clavier. */
+.champ-pages:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
 
 /* Masqué à l'écran, lu par les lecteurs d'écran. */
 .masque-visuel {

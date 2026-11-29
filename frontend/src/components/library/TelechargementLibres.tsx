@@ -11,7 +11,7 @@
  * aucune page payée, la même fenêtre annonce l'achat nécessaire : jamais de
  * renvoi muet vers les tarifs.
  */
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
@@ -19,6 +19,7 @@ import { X } from 'lucide-react';
 import { authFetch } from '../../services/api';
 import { signalerStockageRequis } from '../../hooks/useDocumentLibrary';
 import { lancerAction, useActionDocument } from '../../hooks/useActionDocument';
+import { useGarderFocus } from '../../hooks/useGarderFocus';
 import { telechargerFichier } from '../../lib/telechargerFichier';
 import Button from '../ui/Button';
 import { showToast } from '../ui/Toast';
@@ -210,13 +211,9 @@ function FenetreLibres({ choix, tarifs, onAcheter, onContinuer, onClose }: {
   const { action } = useActionDocument(choix.id);
   const occupe = action !== null;
 
-  useEffect(() => {
-    // Focus sur l'action principale (« Acheter »), dernier bouton de la fenêtre.
-    boite.current?.querySelector<HTMLButtonElement>('.ui-btn:last-of-type')?.focus();
-    const echap = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', echap);
-    return () => window.removeEventListener('keydown', echap);
-  }, [onClose]);
+  // Focus sur l'action principale (« Acheter »), dernier bouton de la fenêtre ;
+  // Tab bouclé dans la fenêtre, Échap ferme, le focus revient au bouton d'origine.
+  useGarderFocus(boite, onClose, '.ui-btn:last-of-type');
 
   return createPortal(
     <>

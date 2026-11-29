@@ -3,12 +3,13 @@
  * gardé sur le serveur, vers la langue choisie. L'ancien document reste dans
  * « Mes documents » ; le prix est celui d'un nouveau dépôt.
  */
-import { useEffect, useId, useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import type { DocMeta } from '../../hooks/useDocumentLibrary';
 import { useActionDocument } from '../../hooks/useActionDocument';
+import { useGarderFocus } from '../../hooks/useGarderFocus';
 import LanguagePicker from '../upload/LanguagePicker';
 import Button from '../ui/Button';
 import '../nouveautes/modal.css';
@@ -27,12 +28,9 @@ export default function FenetreRetraduire({ doc, onConfirm, onClose }: {
   const { action } = useActionDocument(doc.id);
   const occupe = action !== null;
 
-  useEffect(() => {
-    boite.current?.querySelector<HTMLButtonElement>('.ui-btn:last-of-type')?.focus();
-    const echap = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', echap);
-    return () => window.removeEventListener('keydown', echap);
-  }, [onClose]);
+  // Focus sur l'action principale, Tab bouclé dans la fenêtre, Échap ferme,
+  // le focus revient au bouton qui l'a ouverte.
+  useGarderFocus(boite, onClose, '.ui-btn:last-of-type');
 
   return createPortal(
     <>
@@ -58,7 +56,7 @@ export default function FenetreRetraduire({ doc, onConfirm, onClose }: {
         <div style={{ marginTop: '14px' }}>
           <LanguagePicker value={langue} onChange={setLangue} ext={doc.ext} />
           {langue === doc.targetLang && (
-            <p role="status" style={{ marginTop: '7px', fontSize: '13px', color: 'var(--gray-600)' }}>
+            <p role="status" style={{ marginTop: '7px', fontSize: '13px', color: '#475569' }}>
               {t('retranslate.same_target')}
             </p>
           )}
