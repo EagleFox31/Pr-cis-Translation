@@ -409,6 +409,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                     # Lue ici, pas dans le fil : `src` est fermé dès l'arrêt,
                     # et un fil abandonné ne doit plus y toucher.
                     matiere = None
+                    complet = None
                     if cle_fiche not in fiches:
                         try:
                             matiere = translate.matiere_fiche_pdf(src)
@@ -416,6 +417,9 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                             # page lue peut nourrir la fiche.
                             if page_src is not src and not any(map(any, matiere)):
                                 matiere = translate.matiere_fiche_pdf(page_src)
+                            else:
+                                # Glossaire : le texte de TOUT le document.
+                                complet = translate.texte_integral_pdf(src)
                         except Exception:       # page illisible : sans fiche
                             matiere = ([], [])
 
@@ -423,7 +427,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                         if matiere is not None:
                             from engines.translation_ai import TranslatorAI
                             fiches[cle_fiche] = TranslatorAI().fiche_document(
-                                *matiere, target_lang)
+                                *matiere, target_lang, textes_complets=complet)
                         translate.translate_extraction(
                             one, target_lang=target_lang,
                             doc_memory=doc_memory, fiche=fiches[cle_fiche])

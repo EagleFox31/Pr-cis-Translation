@@ -762,29 +762,46 @@ def _coherence_document(slides_traduites: dict, pptx_eng, target_lang: str,
 
     incoherents = runtags.termes_incoherents(
         (el["text"], el["translated_text"]) for _sn, el in fragments)
-    a_reprendre = []
-    for sn, el in fragments if incoherents else ():
-        termes = runtags.termes_a_reprendre(el["text"], el["translated_text"],
-                                            incoherents)
-        if not termes:
-            continue
-        el["consigne"] = _CONSIGNE_COHERENCE.format(
-            termes=", ".join(termes), precedente=el["translated_text"])
-        a_reprendre.append(el)
-        slides_touchees.add(sn)
+    univoques = runtags.glossaire_univoque(runtags.separer_fiche(fiche)[1])
+    a_reprendre = []                            # (diapo, el, avant)
+    for sn, el in fragments if incoherents or univoques else ():
+        consignes = []
+        termes = runtags.termes_a_reprendre(
+            el["text"], el["translated_text"], incoherents) if incoherents else []
+        if termes:
+            consignes.append(_CONSIGNE_COHERENCE.format(
+                termes=", ".join(termes), precedente=el["translated_text"]))
+        ecarts = runtags.ecarts_glossaire(el["text"], el["translated_text"],
+                                          univoques)
+        if ecarts:
+            consignes.append(runtags.CONSIGNE_GLOSSAIRE.format(
+                termes=runtags.termes_glossaire(ecarts),
+                precedente=el["translated_text"]))
+        if consignes:
+            el["consigne"] = "\n\n".join(consignes)
+            a_reprendre.append((sn, el, el["translated_text"]))
 
+    n_repris = 0
     if a_reprendre:
         if progress_cb:
-            progress_cb(f"cohérence : {len(a_reprendre)} fragment(s) repris "
-                        f"({len(incoherents)} terme(s) concerné(s)).")
+            progress_cb(f"cohérence : {len(a_reprendre)} fragment(s) "
+                        f"vérifié(s) contre le document et son glossaire.")
         # `_translate_batch` écrit `translated_text` DANS ces dictionnaires,
         # qui sont ceux de `slides_traduites` : la correction se propage donc
         # au JSON persistant sans qu'on ait à le reconstruire.
-        ai_translator._translate_batch(a_reprendre, target_lang, progress_cb,
-                                       passes=0,
-                                       cadre={"fiche": fiche} if fiche else None)
-        for el in a_reprendre:
-            el.pop("consigne", None)
+        try:
+            ai_translator._translate_batch(
+                [el for _sn, el, _av in a_reprendre], target_lang, progress_cb,
+                passes=0, cadre={"fiche": fiche} if fiche else None)
+        finally:
+            for _sn, el, _av in a_reprendre:
+                el.pop("consigne", None)
+        # Seule une diapositive dont le texte a CHANGÉ est annoncée : un
+        # cognat ou un autre sens gardé tel quel n'est pas une correction.
+        for sn, el, avant in a_reprendre:
+            if el.get("translated_text") and el["translated_text"] != avant:
+                slides_touchees.add(sn)
+                n_repris += 1
     if not slides_touchees:
         return 0, []
 
@@ -797,7 +814,7 @@ def _coherence_document(slides_traduites: dict, pptx_eng, target_lang: str,
             pptx_eng.inject_slide(sn, {
                 el["id"]: (el.get("translated_text") or el["text"])
                 for el in _elements_de(sd)})
-    return n_unifies + len(a_reprendre), sorted(slides_touchees)
+    return n_unifies + n_repris, sorted(slides_touchees)
 
 
 class DeckSansTexte(ValueError):
