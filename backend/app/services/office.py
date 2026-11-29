@@ -113,6 +113,21 @@ DIAPOS_D_UN_COUP = 20
 # masques) : 10 diapositives coûtent à peine plus qu'une seule. Pic mesuré sur
 # le TSA : 300–360 Mo par lot de 10 (docs/etude-apercu-original-par-page.md).
 DIAPOS_PAR_CONVERSION = 10
+# Le premier paquet, plus court : c'est lui qui fixe l'attente de la première
+# page au dépôt (seuil 15 s). TSA, LibreOffice à froid : 13,8 s avec 5 diapos
+# contre 15,7 s avec 10 (docs/etude-apercu-original-par-page.md, « Premier paquet de 5 »).
+DIAPOS_PREMIER_PAQUET = 5
+
+
+def _paquets(total: int) -> list[tuple[int, int]]:
+    """Bornes (début, fin) incluses des paquets : un premier de
+    `DIAPOS_PREMIER_PAQUET`, puis des paquets de `DIAPOS_PAR_CONVERSION`."""
+    bornes, debut, taille = [], 1, max(1, DIAPOS_PREMIER_PAQUET)
+    while debut <= total:
+        fin = min(total, debut + taille - 1)
+        bornes.append((debut, fin))
+        debut, taille = fin + 1, max(1, DIAPOS_PAR_CONVERSION)
+    return bornes
 
 
 def _convertir(file_bytes: bytes, ext: str, on_pages=None) -> bytes:
@@ -154,7 +169,7 @@ def _nb_diapos(file_bytes: bytes) -> int:
 
 
 def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
-    """Un PPTX converti `DIAPOS_PAR_CONVERSION` diapositives à la fois, puis
+    """Un PPTX converti par paquets (`_paquets`), puis
     réassemblé : le PDF du deck entier, sans son pic de mémoire.
 
     Une diapositive masquée, que LibreOffice n'exporte pas, est remplacée par
@@ -178,8 +193,8 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
             lot_path = os.path.join(td, "lot.pptx")
             blanches: list[int] = []   # positions finales (0-based), croissantes
             with fitz.open() as sortie:
-                for debut in range(1, total + 1, DIAPOS_PAR_CONVERSION):
-                    nums = set(range(debut, min(total, debut + DIAPOS_PAR_CONVERSION - 1) + 1))
+                for debut, fin in _paquets(total):
+                    nums = set(range(debut, fin + 1))
                     eng.build_partial_pptx(lot_path, max(nums), only_slides=nums)
                     with open(lot_path, "rb") as f:
                         partiel = f.read()
@@ -245,19 +260,18 @@ def _attribut(balise: bytes, nom: bytes) -> str | None:
     return m.group(1).decode("utf-8") if m else None
 
 
-def _cibles(contenu: bytes, rels: str) -> list[tuple[bytes, str]]:
-    """(balise, partie visée) de chaque relation interne d'un fichier .rels."""
-    from posixpath import dirname, join, normpath
-    from urllib.parse import unquote
+def _cibles(contenu: bytes, rels: str, presents) -> list[tuple[bytes, str]]:
+    """(balise, partie visée) de chaque relation interne d'un fichier .rels ;
+    la partie est nommée comme dans le zip (`partie_visee`)."""
+    from posixpath import dirname
+    from engines.pptx.parties import partie_visee
     source = dirname(dirname(rels))          # ppt/slides/_rels/x.rels -> ppt/slides
     sortie = []
     for balise in _RELATION.findall(contenu):
         cible = _attribut(balise, b"Target")
         if cible is None or _attribut(balise, b"TargetMode") == "External":
             continue
-        cible = unquote(cible)
-        partie = cible.lstrip("/") if cible.startswith("/") else normpath(join(source, cible))
-        sortie.append((balise, partie))
+        sortie.append((balise, partie_visee(cible, source, presents)))
     return sortie
 
 
@@ -281,7 +295,7 @@ def alleger_pptx(data: bytes) -> bytes:
             utilises: set[str] = set()
             for n in noms:
                 if re.fullmatch(r"ppt/slides/_rels/slide\d+\.xml\.rels", n):
-                    utilises |= {p for _, p in _cibles(archive.read(n), n)
+                    utilises |= {p for _, p in _cibles(archive.read(n), n, presents)
                                  if p.startswith("ppt/slideLayouts/")}
             modifies: dict[str, bytes] = {}
             for n in noms:
@@ -289,7 +303,7 @@ def alleger_pptx(data: bytes) -> bytes:
                     continue
                 contenu = archive.read(n)
                 retires = set()
-                for balise, partie in _cibles(contenu, n):
+                for balise, partie in _cibles(contenu, n, presents):
                     if partie.startswith("ppt/slideLayouts/") and partie not in utilises:
                         contenu = contenu.replace(balise, b"")
                         retires.add(_attribut(balise, b"Id"))
@@ -315,13 +329,12 @@ def alleger_pptx(data: bytes) -> bytes:
                 if rels in gardees or rels not in presents:
                     continue
                 gardees.add(rels)
-                for _, partie in _cibles(lire(rels), rels):
+                for _, partie in _cibles(lire(rels), rels, presents):
                     if partie in presents and partie not in gardees:
                         gardees.add(partie)
                         a_voir.append(_rels_de(partie))
-            types = re.sub(rb'<Override\b[^>]*PartName="/([^"]+)"[^>]*/>',
-                           lambda m: m.group(0) if m.group(1).decode("utf-8") in gardees
-                           else b"", archive.read("[Content_Types].xml"))
+            from engines.pptx.parties import garder_overrides
+            types = garder_overrides(archive.read("[Content_Types].xml"), gardees)
             modifies["[Content_Types].xml"] = types
             sortie = BytesIO()
             with zipfile.ZipFile(sortie, "w", zipfile.ZIP_DEFLATED) as allege:
@@ -338,7 +351,7 @@ def _parties_diapos(archive: zipfile.ZipFile) -> list[str | None]:
     """Partie XML de chaque diapositive, dans l'ordre de présentation."""
     cibles = {_attribut(b, b"Id"): p
               for b, p in _cibles(archive.read("ppt/_rels/presentation.xml.rels"),
-                             "ppt/_rels/presentation.xml.rels")}
+                             "ppt/_rels/presentation.xml.rels", set(archive.namelist()))}
     liste = re.search(rb"<p:sldIdLst>(.*?)</p:sldIdLst>",
                       archive.read("ppt/presentation.xml"), re.S)
     return [cibles.get(_attribut(balise, b"r:id"))
@@ -403,7 +416,7 @@ def figer_numeros(data: bytes, premier: int) -> bytes:
                 rels = _rels_de(partie)
                 if rels not in presents:
                     return None
-                for _, p in _cibles(archive.read(rels), rels):
+                for _, p in _cibles(archive.read(rels), rels, presents):
                     if p.startswith(dossier) and p in presents:
                         return p
                 return None

@@ -24,6 +24,34 @@ _SLIDE_REL_TYPE = ("http://schemas.openxmlformats.org/officeDocument/"
                    "2006/relationships/slide")
 
 
+def _parties_atteintes(temp_path, presentes: set[str], control_bytes: dict[str, bytes]) -> set[str]:
+    """Parties (et leurs .rels) atteintes depuis `_rels/.rels` en suivant les
+    relations internes ; les .rels recalculés en mémoire priment sur le disque."""
+    from posixpath import basename, dirname, join
+    from engines.pptx.parties import partie_visee
+    atteintes = {"[Content_Types].xml"}
+    a_voir = ["_rels/.rels"]
+    while a_voir:
+        rels = a_voir.pop()
+        if rels in atteintes or rels not in presentes:
+            continue
+        atteintes.add(rels)
+        contenu = control_bytes.get(rels)
+        if contenu is None:
+            with open(os.path.join(temp_path, rels), "rb") as f:
+                contenu = f.read()
+        source = dirname(dirname(rels))
+        for rel in etree.fromstring(contenu):
+            cible = rel.get("Target")
+            if cible is None or rel.get("TargetMode") == "External":
+                continue
+            partie = partie_visee(cible, source, presentes)
+            if partie in presentes and partie not in atteintes:
+                atteintes.add(partie)
+                a_voir.append(join(dirname(partie), "_rels", basename(partie) + ".rels"))
+    return atteintes
+
+
 def _ordre_diapositives(temp_path) -> list[int]:
     """Numéros de FICHIER des diapositives, dans l'ordre d'AFFICHAGE.
 
@@ -1365,10 +1393,27 @@ class PPTXTranslatorEngine:
         # deck partiel, LibreOffice 7.4 plante (Signal 6) sur ces sauts, même
         # vers une slide présente (lien de la slide vers elle-même). On retire
         # la relation ET le lien qui la cite, dans le zip partiel seulement
-        # (aperçu) ; le fichier final n'exclut rien et garde ses liens.
+        # (aperçu, ou fichier livré quand la sélection de pages s'arrête avant
+        # la dernière diapositive) ; un fichier complet garde ses liens.
         if exclus:
             control_bytes.update(
                 self._retirer_liens_diapos(temp_path, garder, control_bytes))
+
+        # 6. Deck partiel (aperçu, ou sélection de pages livrée) : seules les
+        # parties encore atteintes depuis la racine. Les médias des slides
+        # exclues étaient recopiés dans chaque paquet de l'aperçu, puis retirés
+        # par son allègement (docs/etude-apercu-original-par-page.md, « Premier paquet de 5 »).
+        # Un .rels illisible : on garde tout, comme avant.
+        if exclus:
+            from engines.pptx.parties import garder_overrides
+            try:
+                atteintes = _parties_atteintes(temp_path, all_set, control_bytes)
+            except (etree.XMLSyntaxError, OSError):
+                atteintes = None
+            if atteintes is not None:
+                include = [rel for rel in include if rel in atteintes]
+                if ct_rel in control_bytes:
+                    control_bytes[ct_rel] = garder_overrides(control_bytes[ct_rel], atteintes)
 
         # ── Reconstruire le ZIP (atomique) : contrôle depuis la mémoire, le reste du disque ──
         tmp_out = output_path + ".tmp"

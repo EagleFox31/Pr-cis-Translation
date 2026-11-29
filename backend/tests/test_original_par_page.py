@@ -439,11 +439,233 @@ async def test_routes(ok, deck: bytes, tmp):
             await db.commit()
 
 
+def _deck_images(n: int = 3) -> bytes:
+    """Deck de `n` diapositives, chacune avec sa propre image et ses notes."""
+    from PIL import Image
+    prs = Presentation()
+    for i in range(n):
+        s = prs.slides.add_slide(prs.slide_layouts[6])
+        b = BytesIO()
+        Image.new("RGB", (20, 20), (i * 80, 40, 0)).save(b, "PNG")
+        b.seek(0)
+        s.shapes.add_picture(b, Inches(1), Inches(1))
+        s.notes_slide.notes_text_frame.text = f"note {i + 1}"
+    o = BytesIO()
+    prs.save(o)
+    return o.getvalue()
+
+
+def _remap(data: bytes, fn) -> bytes:
+    """Copie du zip où `fn(nom, octets)` renvoie (nouveau nom, octets)."""
+    out = BytesIO()
+    with zipfile.ZipFile(BytesIO(data)) as zi, zipfile.ZipFile(out, "w") as zo:
+        for n in zi.namelist():
+            nom, octets = fn(n, zi.read(n))
+            zo.writestr(nom, octets)
+    return out.getvalue()
+
+
+def _medias(data: bytes) -> list[str]:
+    with zipfile.ZipFile(BytesIO(data)) as z:
+        return sorted(n for n in z.namelist() if n.startswith("ppt/media/"))
+
+
+def _extrait(data: bytes, nums: set, tmp: str, nom: str):
+    """Extrait des diapositives `nums` : (octets, None) ou (None, exception)."""
+    import engines
+    src = os.path.join(tmp, nom + ".pptx")
+    with open(src, "wb") as f:
+        f.write(data)
+    out = os.path.join(tmp, nom + "_extrait.pptx")
+    eng = engines.new_engine("pptx")
+    eng._extract_zip(src)
+    try:
+        eng.build_partial_pptx(out, max(nums), only_slides=nums)
+    except Exception as e:  # noqa: BLE001 -- le test rapporte l'exception
+        return None, e
+    finally:
+        eng._cleanup_temp()
+    with open(out, "rb") as f:
+        return f.read(), None
+
+
+def _coherence(data: bytes) -> list[str]:
+    """Défauts d'un paquet : relation interne sans cible, Override sans
+    partie, partie sans type."""
+    from posixpath import dirname, join, normpath
+    from urllib.parse import unquote
+    defauts = []
+    with zipfile.ZipFile(BytesIO(data)) as z:
+        noms = {n for n in z.namelist() if not n.endswith("/")}
+        minuscules = {n.lower() for n in noms}
+        ct = z.read("[Content_Types].xml").decode("utf-8")
+        overrides = set(re.findall(r'PartName="/([^"]+)"', ct))
+        exts = {e.lower() for e in re.findall(r'Default Extension="([^"]+)"', ct)}
+        for o in overrides:
+            if o.lower() not in minuscules and unquote(o).lower() not in minuscules:
+                defauts.append(f"Override sans partie : {o}")
+        types = {t.lower() for o in overrides for t in (o, unquote(o))}
+        for n in noms:
+            if n.endswith(".rels"):
+                source = dirname(dirname(n))
+                for rel in re.findall(r"<Relationship\b[^>]*>", z.read(n).decode("utf-8")):
+                    cible = re.search(r'Target="([^"]+)"', rel).group(1)
+                    formes = {normpath(join(source, c)).lower() for c in (cible, unquote(cible))}
+                    if 'TargetMode="External"' not in rel and not formes & minuscules:
+                        defauts.append(f"cible absente : {n} -> {cible}")
+            elif n != "[Content_Types].xml" and n.lower() not in types \
+                    and n.rsplit(".", 1)[-1].lower() not in exts:
+                defauts.append(f"partie sans type : {n}")
+    return defauts
+
+
+def _ouvre(data: bytes) -> str:
+    """'' si python-pptx ouvre le paquet et lit chaque image, sinon l'erreur."""
+    try:
+        for s in Presentation(BytesIO(data)).slides:
+            for sh in s.shapes:
+                if sh.shape_type == 13:
+                    sh.image.blob
+        return ""
+    except Exception as e:  # noqa: BLE001
+        return f"{type(e).__name__}: {e}"
+
+
+def test_extrait(ok, tmp):
+    """Paquet de diapositives (`build_partial_pptx`, étape 6) et allègement
+    de l'aperçu : seules les parties atteintes restent, chacune typée, et un
+    nom encodé (`%20`) est reconnu sous ses deux formes."""
+    base = _deck_images(3)
+    tous = _medias(base)
+
+    x, e = _extrait(base, {1}, tmp, "temoin")
+    ok("EXTRAIT  paquet partiel construit", x is not None, e)
+    if x is not None:
+        ok("EXTRAIT  médias des diapositives exclues retirés",
+           len(tous) == 3 and len(_medias(x)) == 1, (tous, _medias(x)))
+        ok("EXTRAIT  paquet cohérent (cibles, Override, types)",
+           not _coherence(x), _coherence(x))
+        ok("EXTRAIT  python-pptx l'ouvre, image lisible", not _ouvre(x), _ouvre(x))
+    x, e = _extrait(base, {1, 2, 3}, tmp, "complet")
+    ok("EXTRAIT  toutes les diapositives : rien retiré",
+       x is not None and _medias(x) == tous, e or (x and _medias(x)))
+
+    # A : membre nommé littéralement « image%201.png », cible identique.
+    def a(n, d):
+        if n == "ppt/media/image1.png":
+            return "ppt/media/image%201.png", d
+        if n == "ppt/slides/_rels/slide1.xml.rels":
+            d = d.replace(b"../media/image1.png", b"../media/image%201.png")
+        return n, d
+    x, e = _extrait(_remap(base, a), {1, 2}, tmp, "litteral")
+    ok("ENCODE  membre littéral « image%201.png » gardé",
+       x is not None and "ppt/media/image%201.png" in _medias(x), e or (x and _medias(x)))
+    ok("ENCODE  membre littéral : paquet cohérent et lisible",
+       x is not None and not _coherence(x) and not _ouvre(x),
+       e or (x and (_coherence(x), _ouvre(x))))
+
+    # B2 : partie XML « notes Slide1.xml », cible et Override en %20.
+    def b2(n, d):
+        if n == "ppt/notesSlides/notesSlide1.xml":
+            return "ppt/notesSlides/notes Slide1.xml", d
+        if n == "ppt/notesSlides/_rels/notesSlide1.xml.rels":
+            return "ppt/notesSlides/_rels/notes Slide1.xml.rels", d
+        if n == "ppt/slides/_rels/slide1.xml.rels":
+            d = d.replace(b"notesSlide1.xml", b"notes%20Slide1.xml")
+        if n == "[Content_Types].xml":
+            d = d.replace(b"/ppt/notesSlides/notesSlide1.xml",
+                          b"/ppt/notesSlides/notes%20Slide1.xml")
+        return n, d
+    x, e = _extrait(_remap(base, b2), {1}, tmp, "espace")
+    garde = False
+    if x is not None:
+        with zipfile.ZipFile(BytesIO(x)) as z:
+            garde = ("ppt/notesSlides/notes Slide1.xml" in z.namelist()
+                     and b"notes%20Slide1.xml" in z.read("[Content_Types].xml"))
+    ok("ENCODE  partie « notes Slide1.xml » gardée avec son Override %20", garde, e)
+    ok("ENCODE  partie avec espace : paquet cohérent",
+       x is not None and not _coherence(x), e or (x and _coherence(x)))
+
+    # Casse : la norme OPC compare les noms sans la casse (cible « Image1.png »,
+    # Override « /PPT/media/IMAGE1.PNG » pour le membre « image1.png »).
+    def casse(n, o):
+        if n == "ppt/slides/_rels/slide1.xml.rels":
+            o = o.replace(b"../media/image1.png", b"../media/Image1.png")
+        if n == "[Content_Types].xml":
+            o = o.replace(b"</Types>", b'<Override PartName="/PPT/media/IMAGE1.PNG" '
+                          b'ContentType="image/png"/></Types>')
+        return n, o
+    x, e = _extrait(_remap(base, casse), {1, 2}, tmp, "casse")
+    garde = False
+    if x is not None:
+        with zipfile.ZipFile(BytesIO(x)) as z:
+            garde = ("ppt/media/image1.png" in z.namelist()
+                     and b"/PPT/media/IMAGE1.PNG" in z.read("[Content_Types].xml"))
+    ok("CASSE  image visée avec une autre casse gardée, Override compris",
+       garde, e or (x and _medias(x)))
+    leger = office.alleger_pptx(_remap(base, casse))
+    ok("CASSE  allègement : image gardée", "ppt/media/image1.png" in _medias(leger),
+       _medias(leger))
+
+    # D : .rels illisible dans une partie atteinte : repli, rien retiré.
+    def d(n, o):
+        if n == "ppt/notesSlides/_rels/notesSlide1.xml.rels":
+            o = o.replace(b"</Relationships>", b"<Relationships>")
+        return n, o
+    x, e = _extrait(_remap(base, d), {1}, tmp, "illisible")
+    ok("REPLI  .rels illisible : extrait construit, médias gardés",
+       x is not None and _medias(x) == tous, e or (x and _medias(x)))
+
+    # Allègement de l'aperçu : image « image 1.png » visée en %20.
+    def b(n, o):
+        if n == "ppt/media/image1.png":
+            return "ppt/media/image 1.png", o
+        if n == "ppt/slides/_rels/slide1.xml.rels":
+            o = o.replace(b"../media/image1.png", b"../media/image%201.png")
+        return n, o
+    # python-pptx ne décode pas la cible : il bute déjà sur l'original, le
+    # test compare donc l'allégé à l'original au lieu d'exiger l'ouverture.
+    original = _remap(base, b)
+    leger = office.alleger_pptx(original)
+    ok("ALLEGER  image au nom encodé gardée",
+       "ppt/media/image 1.png" in _medias(leger), _medias(leger))
+    ok("ALLEGER  paquet cohérent, lu comme l'original",
+       not _coherence(leger) and _ouvre(leger) == _ouvre(original),
+       (_coherence(leger), _ouvre(leger), _ouvre(original)))
+
+    def a(n, o):
+        if n == "ppt/media/image1.png":
+            return "ppt/media/image%201.png", o
+        if n == "ppt/slides/_rels/slide1.xml.rels":
+            o = o.replace(b"../media/image1.png", b"../media/image%201.png")
+        return n, o
+    leger = office.alleger_pptx(_remap(base, a))
+    ok("ALLEGER  membre littéral « image%201.png » gardé, paquet cohérent",
+       "ppt/media/image%201.png" in _medias(leger) and not _coherence(leger),
+       (_medias(leger), _coherence(leger)))
+
+
 def run() -> int:
     checks: list[tuple[str, bool, str]] = []
 
     def ok(nom, cond, detail=""):
         checks.append((nom, bool(cond), str(detail)))
+
+    # Premier paquet court (première page vite au dépôt), puis paquets pleins.
+    p = office._paquets
+    ok("paquets : 5 puis 10, sans trou ni chevauchement",
+       p(75)[:3] == [(1, 5), (6, 15), (16, 25)] and p(75)[-1] == (66, 75)
+       and sum(f - d + 1 for d, f in p(75)) == 75, p(75))
+    ok("paquets : bords (0, 5, 6, 21 diapositives)",
+       p(0) == [] and p(5) == [(1, 5)] and p(6) == [(1, 5), (6, 6)]
+       and p(21) == [(1, 5), (6, 15), (16, 21)])
+    premier, plein = office.DIAPOS_PREMIER_PAQUET, office.DIAPOS_PAR_CONVERSION
+    office.DIAPOS_PREMIER_PAQUET = office.DIAPOS_PAR_CONVERSION = 0
+    try:
+        ok("paquets : tailles à 0 ramenées à 1 (pas de boucle sans fin)",
+           p(3) == [(1, 1), (2, 2), (3, 3)], p(3))
+    finally:
+        office.DIAPOS_PREMIER_PAQUET, office.DIAPOS_PAR_CONVERSION = premier, plein
 
     tmp = tempfile.mkdtemp(prefix="original_par_page_")
     cache_vrai, convertir_vrai = office.PREVIEW_CACHE_DIR, moteur_office.convert_to_pdf
@@ -453,6 +675,7 @@ def run() -> int:
     moteur_office.convert_to_pdf = faux
     stockage.limiter_apercus = lambda *a, **k: 0
     try:
+        test_extrait(ok, tmp)
         deck = test_service(ok, faux)
         stockage.limiter_apercus = limiter_vrai
         test_purge(ok, tmp)
