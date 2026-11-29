@@ -675,11 +675,13 @@ async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[s
 
 
 def _fiche_du_fichier(chemin: str, ext: str) -> dict:
-    from app.services.office import empreinte_fichier, fiche_original
+    """Le fichier n'est relu qu'à la première fiche ou pour lancer la
+    conversion : l'empreinte est gardée par (chemin, date, taille), le
+    format du deck par empreinte."""
+    from app.services.office import empreinte_fichier, fiche_par_empreinte
     if ext != "pptx":
         return {"entier": True}
-    data = _lire(chemin)
-    fiche = fiche_original(data, ext, empreinte_fichier(chemin, data))
+    fiche = fiche_par_empreinte(empreinte_fichier(chemin), lambda: _lire(chemin))
     return fiche if fiche is not None else {"entier": True}
 
 

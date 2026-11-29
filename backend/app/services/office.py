@@ -619,21 +619,56 @@ def fiche_original(file_bytes: bytes, ext: str, file_hash: str | None = None) ->
     le lecteur retombe sur la conversion d'un bloc."""
     if ext != "pptx":
         return None
-    total = _nb_diapos(file_bytes)
+    return fiche_par_empreinte(file_hash or get_file_hash(file_bytes), lambda: file_bytes)
+
+
+# Format de chaque deck déjà lu : empreinte -> (diapos, largeur, hauteur).
+# Le lecteur sonde la fiche toutes les 2 s ; le contenu d'une empreinte ne
+# change pas, le fichier n'est donc relu que pour lancer la conversion.
+_formats: dict[str, tuple[int, float | None, float | None]] = {}
+
+
+def _a_lancer(file_hash: str) -> bool:
+    """Vrai si `_lancer` démarrerait une conversion : évite de relire le
+    fichier quand elle tourne déjà ou qu'elle est en pause après un échec."""
+    with _conversions_mutex:
+        en_cours = _conversions.get(file_hash)
+        if en_cours is not None and en_cours.is_alive():
+            return False
+        echec = _echecs.get(file_hash)
+        return echec is None or time.monotonic() - echec >= _PAUSE_APRES_ECHEC
+
+
+def fiche_par_empreinte(file_hash: str, lire) -> dict | None:
+    """`fiche_original` d'un PPTX connu par son empreinte. `lire()` rend son
+    contenu ; il n'est appelé qu'à la première fiche, puis pour lancer une
+    conversion, jamais à chaque sondage."""
+    fmt = _formats.get(file_hash)
+    contenu = None
+    if fmt is None:
+        contenu = lire()
+        total = _nb_diapos(contenu)
+        if total <= DIAPOS_D_UN_COUP:
+            fmt = (total, None, None)
+        else:
+            from app.services.progressive_preview import taille_diapositive
+            fmt = (total, *taille_diapositive(BytesIO(contenu)))
+        if len(_formats) > 256:
+            _formats.clear()
+        _formats[file_hash] = fmt
+    total, largeur, hauteur = fmt
     if total <= DIAPOS_D_UN_COUP:
         return None
-    from app.services.progressive_preview import taille_diapositive
-    file_hash = file_hash or get_file_hash(file_bytes)
     versions = versions_pages(dossier_pages(file_hash))
     pretes = sorted(int(n) for n in versions if 1 <= int(n) <= total)
     if len(pretes) < total:
-        _lancer(file_bytes, file_hash)
+        if _a_lancer(file_hash):
+            _lancer(contenu if contenu is not None else lire(), file_hash)
     else:
         try:   # servi = récent : la borne du cache efface d'abord les plus anciens
             os.utime(os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pdf"))
         except OSError:
             pass
-    largeur, hauteur = taille_diapositive(BytesIO(file_bytes))
     return {"total": total, "largeur": largeur, "hauteur": hauteur,
             "pretes": pretes, "versions": {str(n): versions[str(n)] for n in pretes},
             "filigranees": [], "empreinte": file_hash,

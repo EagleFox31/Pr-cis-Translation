@@ -159,13 +159,40 @@ def test_service(ok, faux: FauxLibreOffice):
     ok("FIN  fiche relue : aucune nouvelle conversion",
        h not in office._conversions and faux.appels == 3, faux.appels)
 
+    # Sondage : le fichier n'est lu qu'une fois (format + lancement), jamais
+    # pendant ni après la conversion (audit, point 4).
+    deck_d = _deck(23, graine="D")
+    hd = get_file_hash(deck_d)
+    lectures = []
+
+    def lire_d():
+        lectures.append(1)
+        return deck_d
+    f = office.fiche_par_empreinte(hd, lire_d)
+    ok("SONDAGE  1re fiche : une seule lecture (format et lancement)",
+       f["total"] == 23 and len(lectures) == 1, len(lectures))
+    for _ in range(5):
+        office.fiche_par_empreinte(hd, lire_d)
+    ok("SONDAGE  pendant la conversion : aucune lecture", len(lectures) == 1, len(lectures))
+    _fin_conversion(hd)
+    for _ in range(5):
+        f = office.fiche_par_empreinte(hd, lire_d)
+    ok("SONDAGE  après la conversion : aucune lecture, 23 pages",
+       len(lectures) == 1 and f["pretes"] == list(range(1, 24)), len(lectures))
+    lectures_petit = []
+    petit = _deck(4, graine="E")
+    for _ in range(3):
+        office.fiche_par_empreinte(get_file_hash(petit), lambda: lectures_petit.append(1) or petit)
+    ok("SONDAGE  petit deck : lu une fois, servi d'un bloc", len(lectures_petit) == 1, len(lectures_petit))
+
     # PDF en cache mais dossier purgé : découpé sans LibreOffice.
     shutil.rmtree(office.dossier_pages(h))
+    avant = faux.appels
     f = office.fiche_original(deck, "pptx")
     _fin_conversion(h)
     f = office.fiche_original(deck, "pptx")
     ok("CACHE  dossier purgé : pages refaites depuis le PDF, sans conversion",
-       f["pretes"] == list(range(1, 26)) and faux.appels == 3, f"{faux.appels} {f['pretes'][:3]}")
+       f["pretes"] == list(range(1, 26)) and faux.appels == avant, f"{faux.appels - avant} {f['pretes'][:3]}")
     ok("CACHE  pages découpées identiques au pixel",
        all(_pixels(office.page_original(h, n)) == _pixels(complet, n - 1) for n in (1, 13, 25)))
 
@@ -295,6 +322,27 @@ async def test_routes(ok, deck: bytes, tmp):
             petit = depots.creer(moi.id, "petit.pptx", lambda p: open(p, "wb").write(_deck(3)))
             r = c.get(f"/api/preview/pages?upload_id={petit}", headers=h)
             ok("DEPOT  petit deck : servi d'un bloc", r.json() == {"entier": True}, r.text[:80])
+
+            # Sondages répétés : ni relecture du fichier ni nouveau hachage.
+            import app.api.documents as api_documents
+            import app.api.translate as api_translate
+            lus, hachages = [], []
+            lire_doc, lire_dep, hacher = (api_documents._lire, api_translate._lire_depot,
+                                          office.get_file_hash)
+            api_documents._lire = lambda p: lus.append(p) or lire_doc(p)
+            api_translate._lire_depot = lambda p: lus.append(p) or lire_dep(p)
+            office.get_file_hash = lambda b: hachages.append(1) or hacher(b)
+            try:
+                for _ in range(4):
+                    a = c.get(base, headers=h)
+                    b = c.get(f"/api/preview/pages?upload_id={depot}", headers=h)
+                    p = c.get(f"/api/preview/pages/3?upload_id={depot}", headers=h)
+            finally:
+                api_documents._lire, api_translate._lire_depot = lire_doc, lire_dep
+                office.get_file_hash = hacher
+            ok("SONDAGE  routes : 4 sondages sans relecture ni hachage",
+               a.status_code == b.status_code == p.status_code == 200
+               and not lus and not hachages, f"{len(lus)} lectures, {len(hachages)} hachages")
     finally:
         async with async_session() as db:
             for i in ids:
