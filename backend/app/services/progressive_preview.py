@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 from typing import Callable
 
@@ -229,8 +230,14 @@ class ApercuParPage:
         return manquent
 
     def greffer(self, pages: list[int]) -> bytes:
-        """Rend ces pages, `par_conversion` au plus par appel à LibreOffice,
-        les range sur disque, puis renvoie l'aperçu assemblé.
+        """Rend ces pages (voir `rendre`), puis renvoie l'aperçu assemblé."""
+        self.rendre(pages)
+        return self.assembler()
+
+    def rendre(self, pages: list[int]) -> None:
+        """Rend ces pages, `par_conversion` au plus par appel à LibreOffice, et
+        les range sur disque. N'assemble rien : le coût reste celui des seules
+        pages demandées.
 
         Mêmes gardes que `ProgressivePreview.greffer` : une page hors du
         document, ou un rendu dont le nombre de pages ne correspond pas, lève
@@ -260,7 +267,6 @@ class ApercuParPage:
                     ecrire_atomiquement(self.chemin_page(num), une.tobytes())
                     une.close()
                     self._pretes.add(num)
-        return self.assembler()
 
     def assembler(self) -> bytes:
         """Pages rendues + pages « en attente », dans l'ordre du document.
@@ -278,6 +284,94 @@ class ApercuParPage:
                 else:
                     sortie.new_page(width=largeur, height=hauteur)
             return sortie.tobytes()
+
+
+_CACHE_ASSEMBLAGES_MAX = 8
+_cache_assemblages: dict[tuple, bytes] = {}
+_verrou_assemblages = threading.Lock()
+
+
+def _assembler_pages(dossier: str, total: int, pretes: list[int], mode: str,
+                     taille, tailles) -> bytes | None:
+    """Construit l'aperçu entier depuis les pages rangées dans `dossier`."""
+    if mode == "pdf":
+        k = 0
+        while k + 1 in pretes:
+            k += 1
+        if k == 0:
+            return None
+        with fitz.open() as sortie:
+            for num in range(1, k + 1):
+                with fitz.open(os.path.join(dossier, f"{num}.pdf")) as une:
+                    sortie.insert_pdf(une, from_page=0, to_page=0)
+            return sortie.tobytes(garbage=2, deflate=True)
+    with fitz.open() as sortie:
+        for num in range(1, total + 1):
+            if num in pretes:
+                with fitz.open(os.path.join(dossier, f"{num}.pdf")) as une:
+                    sortie.insert_pdf(une, from_page=0, to_page=0)
+            else:
+                largeur, hauteur = (tailles[num - 1] if tailles
+                                    and num - 1 < len(tailles) else taille)
+                sortie.new_page(width=largeur, height=hauteur)
+        return sortie.tobytes()
+
+
+def assembler_depuis_dossier(dossier: str, total: int, pretes: list[int],
+                             mode: str, taille=(960.0, 540.0),
+                             tailles=None) -> bytes | None:
+    """Aperçu ENTIER d'un job page par page, assemblé à la demande.
+
+    `mode` "pdf" : les pages 1..k prêtes sans trou (None s'il n'y en a aucune).
+    `mode` "pptx" : toutes les pages ; celles qui manquent sont blanches, au
+    format `tailles[n-1]` sinon `taille`. Une page annoncée prête mais absente
+    du disque est tenue pour absente.
+
+    Le résultat est gardé tant que la liste des pages et la date d'écriture de
+    chacune n'ont pas changé : un appel sans page nouvelle ne coûte rien.
+    """
+    if mode not in ("pdf", "pptx"):
+        raise ValueError(f"mode d'assemblage inconnu : {mode!r}")
+    existantes, dates = [], []
+    for n in sorted(set(pretes)):
+        try:
+            dates.append(os.stat(os.path.join(dossier, f"{n}.pdf")).st_mtime_ns)
+        except OSError:
+            continue
+        existantes.append(n)
+    cle = (dossier, mode, total, tuple(existantes), tuple(dates),
+           tuple(taille or ()), tuple(map(tuple, tailles or ())))
+    with _verrou_assemblages:
+        if cle in _cache_assemblages:
+            return _cache_assemblages[cle]
+    data = _assembler_pages(dossier, total, existantes, mode, taille, tailles)
+    if data is not None:
+        with _verrou_assemblages:
+            # Un seul état par dossier : l'ancien ne servira plus.
+            for ancienne in [c for c in _cache_assemblages if c[0] == dossier]:
+                del _cache_assemblages[ancienne]
+            while len(_cache_assemblages) >= _CACHE_ASSEMBLAGES_MAX:
+                _cache_assemblages.pop(next(iter(_cache_assemblages)))
+            _cache_assemblages[cle] = data
+    return data
+
+
+def partiel_du_job(job: dict, pretes: list[int] | None = None) -> bytes | None:
+    """Aperçu entier d'un job qui a un aperçu page par page (fiche
+    `apercu_pages`), assemblé à la demande ; None s'il n'a encore rien à
+    montrer. `pretes` : liste relevée par l'appelant avant l'appel (sinon celle
+    du job). Bloquant : à appeler via `run_in_threadpool`."""
+    fiche = job.get("apercu_pages") or {}
+    chemin = job.get("partial_path")
+    if not fiche or not chemin:
+        return None
+    if pretes is None:
+        pretes = job.get("partial_pages") or []
+    return assembler_depuis_dossier(
+        chemin + ".pages", int(fiche["total"]), list(pretes),
+        fiche.get("mode", "pptx"),
+        taille=tuple(fiche.get("taille") or (960.0, 540.0)),
+        tailles=fiche.get("tailles"))
 
 
 def taille_diapositive(chemin_pptx: str) -> tuple[float, float]:

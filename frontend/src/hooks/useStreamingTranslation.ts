@@ -305,9 +305,9 @@ export function useStreamingTranslation(deviceSignals = true) {
         // mauvais document sans que rien ne signale l'erreur.
         lastPartialRef.current = null;
         oublierPages();
-        // Seules les présentations ont un aperçu découpé : inutile de demander
-        // la fiche (404 à chaque page) pour les autres formats.
-        if (!/\.pptx$/i.test(file.name)) modeRef.current = 'blob';
+        // Seuls les PDF et les présentations ont un aperçu découpé : inutile de
+        // demander la fiche (404 à chaque page) pour les autres formats.
+        if (!/\.(pptx|pdf)$/i.test(file.name)) modeRef.current = 'blob';
         jobIdRef.current = null;
         documentIdRef.current = null;
         fetchingRef.current = false;

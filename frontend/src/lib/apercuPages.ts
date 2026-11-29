@@ -9,6 +9,8 @@ export interface FichePages {
   filigranees: number[];
   /** Version de chaque page prête : change quand le serveur la refait. */
   versions: Record<string, number>;
+  /** Format de chaque page, `[largeur, hauteur]` (points), quand elles diffèrent (PDF). */
+  tailles?: [number, number][];
 }
 
 /** Une page ouverte : le document pdf.js qui la porte et son numéro dedans. */
@@ -119,7 +121,10 @@ export class ApercuPages extends Blob {
     let ouverte: Promise<PageOuverte>;
     if (this.pretes.has(n)) ouverte = this.ouvrir(n);
     else if (this.fini && this.secours) ouverte = this.depuisSecours(n, this.secours);
-    else return pageVide(this.fiche.largeur, this.fiche.hauteur);
+    else {
+      const [largeur, hauteur] = this.fiche.tailles?.[n - 1] ?? [this.fiche.largeur, this.fiche.hauteur];
+      return pageVide(largeur, hauteur);
+    }
     const { doc, page } = await ouverte;
     return doc.getPage(page);
   }
@@ -146,8 +151,11 @@ export class ApercuPages extends Blob {
 
 function memeFiche(a: FichePages, b: FichePages): boolean {
   const memes = (x: number[], y: number[]) => x.length === y.length && x.every((v, i) => v === y[i]);
+  const memesTailles = (x?: [number, number][], y?: [number, number][]) =>
+    x === y || (!!x && !!y && x.length === y.length
+      && x.every((t, i) => t[0] === y[i][0] && t[1] === y[i][1]));
   return a.total === b.total && a.largeur === b.largeur && a.hauteur === b.hauteur
-    && memes(a.pretes, b.pretes) && memes(a.filigranees, b.filigranees)
+    && memesTailles(a.tailles, b.tailles) && memes(a.pretes, b.pretes) && memes(a.filigranees, b.filigranees)
     && a.pretes.every((n) => a.versions[String(n)] === b.versions[String(n)]);
 }
 

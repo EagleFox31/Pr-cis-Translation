@@ -31,6 +31,7 @@ from app.services.documents import (chemin_traduction_du_document, pages_libres_
                                     traduction_partielle_du_document)
 from app.services.jobs import STATUTS_ARRET, STATUTS_REPRENABLES, jobs
 from app.services.office import convert_to_pdf_bytes
+from app.services.progressive_preview import partiel_du_job
 from app.services.documents import FORMATS_LIBRES
 from app.services.translation_runner import render_translation_bytes
 from app.core.database import get_db
@@ -754,13 +755,24 @@ async def preview_document(
             chemin, rendu = None, None
         else:
             chemin, rendu = job.get("partial_path") if job else None, "partial"
-        if not chemin or not os.path.isfile(chemin):
+        # Aperçu page à page : le partiel entier est assemblé ici depuis les
+        # pages (gardé tant qu'aucune n'a changé), il n'existe pas sur disque.
+        data = None
+        if rendu == "partial" and job and job.get("apercu_pages") and chemin:
+            data = await run_in_threadpool(
+                partiel_du_job, job, list(job.get("partial_pages") or []))
+            if data is None:
+                return Response(status_code=202, headers={"Cache-Control": "no-store",
+                                                          "X-Render": "pending",
+                                                          **_entetes_pages(job, doc.id)})
+        elif not chemin or not os.path.isfile(chemin):
             if rendu != "partial":
                 raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
             return Response(status_code=202, headers={"Cache-Control": "no-store",
                                                       "X-Render": "pending",
                                                       **_entetes_pages(job, doc.id)})
-        data = await run_in_threadpool(_lire, chemin)
+        else:
+            data = await run_in_threadpool(_lire, chemin)
         filigrane, cibles = pages_filigranees(user, doc, job.get("pages"))
         if filigrane:
             # Même règle que /translate/partial : un plan d'essai ne reçoit

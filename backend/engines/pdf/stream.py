@@ -91,6 +91,16 @@ def _poser_mention(page, texte):
                         align=fitz.TEXT_ALIGN_CENTER, rotate=page.rotation)
 
 
+def _page_seule(out_doc, index) -> bytes:
+    """PDF d'UNE page (indice 0-basé) de `out_doc`."""
+    une = fitz.open()
+    try:
+        une.insert_pdf(out_doc, from_page=index, to_page=index)
+        return une.tobytes(garbage=2, deflate=True)
+    finally:
+        une.close()
+
+
 def _save_partial(out_doc, partial_path):
     """Réécrit le PDF partiel de façon ATOMIQUE (tmp + rename) : un client qui
     le télécharge pendant l'écriture ne voit jamais un fichier tronqué."""
@@ -191,12 +201,17 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                               arret=None, images=None, lecteur_ocr=None, avant_page=None,
                               pages_vides=None, pages_originales=None,
                               signaler_illisibles=False,
-                              pages_non_incluses=None, images_travail=None):
+                              pages_non_incluses=None, images_travail=None,
+                              on_page_written=None):
     """Traduit `pdf_path` page par page vers `output_path`.
 
     pages        : ensemble de numéros 1-basés à traduire (None = toutes) ; les
                    autres pages sont copiées telles quelles de l'original.
     partial_path : PDF partiel réécrit après CHAQUE page (affichage progressif).
+    on_page_written : `(numéro 1-basé, octets)` appelé avec la page SEULE (PDF
+                   d'une page) dès qu'elle est prête, avant l'annonce `done`.
+                   Fourni, il remplace `partial_path`, qui n'est plus réécrit
+                   en cours de route.
     debug        : mode structure — aucune traduction, bordures de debug.
     cache_path   : JSON de reprise — les pages déjà traduites (tr_tagged) y sont
                    relues au lieu d'être re-payées, et chaque page traduite y est
@@ -284,6 +299,18 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
 
     src = fitz.open(pdf_path)
     out = fitz.open()
+
+    def _sauver(index):
+        """Montre la page d'indice `index` (0-basé) : seule, par `on_page_written`
+        quand il est fourni ; sinon, tout le partiel est réécrit."""
+        if on_page_written is None:
+            _save_partial(out, partial_path)
+            return
+        try:
+            on_page_written(index + 1, _page_seule(out, index))
+        except Exception:
+            pass        # l'aperçu n'est qu'une vitrine : jamais d'échec du job
+
     done_pages = []
     traduites = {}          # page -> page_data : matière de la cohérence
     nouvelles = 0           # pages traduites PAR CE passage (hors reprise)
@@ -309,7 +336,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                 # reste vide même quand un rendu n'en reconstruit que quelques-unes.
                 rect = src[page_num].rect
                 out.new_page(width=rect.width, height=rect.height)
-                _save_partial(out, partial_path)
+                _sauver(page_num)
                 _emit(on_event, {"type": "page", "page": human,
                                  "status": "vide",
                                  "done": human, "total": total})
@@ -320,7 +347,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                 if (pages_non_incluses and human in pages_non_incluses
                         and human not in (pages_originales or ())):
                     _poser_mention(out[-1], mention_non_incluse(target_lang))
-                _save_partial(out, partial_path)
+                _sauver(page_num)
                 _emit(on_event, {"type": "page", "page": human,
                                  "status": "copied",
                                  "done": human, "total": total})
@@ -349,7 +376,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
                             _poser_mention(out[-1], mention_non_incluse(target_lang))
                         elif signaler_illisibles and lecture.statut == "illisible":
                             _poser_mention(out[-1], mention_non_traduite(target_lang))
-                    _save_partial(out, partial_path)
+                    _sauver(page_num)
                     _emit(on_event, {"type": "page", "page": human,
                                      "status": "copied" if hors_budget else lecture.statut,
                                      "done": human, "total": total})
@@ -458,7 +485,7 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
             eng.render_page_into(out, page_data, draw_borders=debug,
                                  translated=not debug, src_doc=page_src,
                                  images=None if page_src is not src else images)
-            _save_partial(out, partial_path)
+            _sauver(page_num)
             done_pages.append(human)
             _emit(on_event, {"type": "page", "page": human, "status": "done",
                              "done": human, "total": total})
@@ -498,7 +525,11 @@ def translate_pdf_progressive(pdf_path, output_path, target_lang="fr",
             if touchees:
                 if cache_path:
                     _ecrire_cache()
-                _save_partial(out, partial_path)
+                if on_page_written is None:
+                    _save_partial(out, partial_path)
+                else:
+                    for human in sorted(touchees):
+                        _sauver(human - 1)
                 for human in sorted(touchees):
                     _emit(on_event, {"type": "page", "page": human,
                                      "status": "done",

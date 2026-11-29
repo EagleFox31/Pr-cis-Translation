@@ -997,9 +997,10 @@ def run_pptx_progressive_job(
             comme traduite.
             """
             try:
-                ecrire_atomiquement(partial_path, _apercu.greffer(nums))
-                # APRÈS l'écriture : lue avant le fichier par /partial, la
-                # liste peut retarder sur lui, jamais l'annoncer en avance.
+                _apercu.rendre(nums)
+                # APRÈS l'écriture des pages : lue avant elles par /partial, la
+                # liste peut retarder sur elles, jamais les annoncer en avance.
+                # Le partiel entier est assemblé à la demande, pas ici.
                 jobs.set(job_id, partial_pages=_apercu.liste_pages)
                 jobs.emit(job_id, "partial",
                           {"ready": True, "pages": _apercu.pages_traduites})
@@ -1152,7 +1153,6 @@ def run_pptx_progressive_job(
         # « en attente ». Aucun appel à LibreOffice ici.
         try:
             _apercu.reprendre(slides_to_process)
-            ecrire_atomiquement(partial_path, _apercu.assembler())
             jobs.set(job_id, partial_pages=_apercu.liste_pages)
             jobs.emit(job_id, "partial",
                       {"ready": True, "pages": _apercu.pages_traduites})
@@ -1573,9 +1573,34 @@ def run_pdf_v2_job(
                 job_id, file_bytes, "pdf", target_lang, translation_path,
                 pages=permises,
                 reste=(lambda: budget - len(consommees)) if budget else None)
+        # APERÇU PAGE PAR PAGE : chaque page rendue est rangée seule dans
+        # `<partiel>.pages/{n}.pdf` ; le partiel entier n'est plus réécrit à
+        # chaque page, il est assemblé à la demande (voir `/partial`).
+        dossier_pages = partial_path + ".pages"
+        os.makedirs(dossier_pages, exist_ok=True)
+        with fitz.open(original_path) as d:
+            tailles = [[float(p.rect.width), float(p.rect.height)] for p in d]
+        jobs.set(job_id, apercu_pages={
+            "total": len(tailles),
+            "taille": tailles[0] if tailles else [595.0, 842.0],
+            "tailles": tailles,
+            "mode": "pdf",
+        })
+        pages_ecrites: set[int] = set()
+
+        def on_page_written(num: int, octets: bytes):
+            ecrire_atomiquement(os.path.join(dossier_pages, f"{num}.pdf"), octets)
+            # APRÈS l'écriture : lue avant le fichier par /partial, la liste
+            # peut retarder sur lui, jamais l'annoncer en avance.
+            pages_ecrites.add(num)
+            jobs.set(job_id, partial_pages=sorted(pages_ecrites))
+            jobs.emit(job_id, "partial",
+                      {"ready": True, "pages": len(pages_ecrites)})
+
         pdf_v2_stream.translate_pdf_progressive(
             original_path, output_path, target_lang=target_lang,
             pages=pages_set, partial_path=partial_path, on_event=on_event,
+            on_page_written=on_page_written,
             debug=debug, cache_path=translation_path,
             arret=arret,
             images_travail=travail,

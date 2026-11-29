@@ -1096,7 +1096,16 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     # Word : traduit d'un bloc, sans partiel au fil de l'eau. Une fois fini,
     # l'aperçu est la conversion PDF du résultat (filigranée plus bas).
     resultat = job.get("result_path") or ""
-    if ((not path or not os.path.exists(path)) and job.get("state") == "done"
+    if job.get("apercu_pages") and path:
+        # Aperçu page à page : le partiel entier n'existe pas sur disque, il
+        # est assemblé ici depuis les pages (gardé tant qu'aucune n'a changé).
+        # Liste relevée AVANT l'assemblage : jamais en avance sur lui.
+        pages_pretes = list(job.get("partial_pages") or [])
+        from app.services.progressive_preview import partiel_du_job
+        data = await run_in_threadpool(partiel_du_job, job, pages_pretes)
+        if data is None:
+            raise HTTPException(status_code=202, detail="Aucune page prête pour l'instant.")
+    elif ((not path or not os.path.exists(path)) and job.get("state") == "done"
             and resultat.lower().endswith(".docx") and os.path.exists(resultat)):
         from app.api.documents import _lire
         word = await run_in_threadpool(_lire, resultat)
@@ -1173,11 +1182,13 @@ async def translation_partial_pages(job_id: str, x_api_key: str = Header(None),
     # Une page sans fichier n'est pas servie : l'annoncer prête ferait
     # échouer son affichage.
     pretes = [n for n in pretes if str(n) in versions]
-    return JSONResponse(
-        {"total": fiche["total"], "largeur": largeur, "hauteur": hauteur,
-         "pretes": pretes, "versions": versions,
-         "filigranees": _page_filigranee(pretes, filigrane, cibles)},
-        headers={"Cache-Control": "no-store"})
+    corps = {"total": fiche["total"], "largeur": largeur, "hauteur": hauteur,
+             "pretes": pretes, "versions": versions,
+             "filigranees": _page_filigranee(pretes, filigrane, cibles)}
+    if fiche.get("tailles"):
+        # Pages de formats différents (PDF) : celui de chaque page.
+        corps["tailles"] = fiche["tailles"]
+    return JSONResponse(corps, headers={"Cache-Control": "no-store"})
 
 
 def _versions_pages(dossier: str, pretes: list[int]) -> dict[str, int]:
