@@ -582,8 +582,15 @@ def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
     try:
         pdf = convert_to_pdf_bytes(file_bytes, "pptx")
         deja = {int(n) for n in versions_pages(dossier_pages(file_hash))}
-        if len(deja) < _nb_pages(pdf):
+        n_pages = _nb_pages(pdf)
+        if len(deja) < n_pages:
             _decouper(pdf, file_hash, deja)
+        # Diapositive orpheline (dans l'archive, hors de la présentation) :
+        # comptée mais jamais rendue. Le total suit le PDF obtenu, sinon la
+        # fiche resterait incomplète et relancerait la conversion sans fin.
+        fmt = _formats.get(file_hash)
+        if fmt is not None and n_pages < fmt[0]:
+            _formats[file_hash] = (n_pages, *fmt[1:])
         _echecs.pop(file_hash, None)
     except Exception as exc:
         _echecs[file_hash] = time.monotonic()
@@ -616,7 +623,8 @@ def fiche_original(file_bytes: bytes, ext: str, file_hash: str | None = None) ->
 
     None : document servi d'un bloc (pas un PPTX, ou un deck assez petit pour
     être converti d'un coup, déjà rapide). `echec` : la conversion a échoué,
-    le lecteur retombe sur la conversion d'un bloc."""
+    le lecteur retombe sur la conversion d'un bloc. Les routes passent par
+    `fiche_du_chemin` ; cette enveloppe sert aux tests du service."""
     if ext != "pptx":
         return None
     return fiche_par_empreinte(file_hash or get_file_hash(file_bytes), lambda: file_bytes)
@@ -694,6 +702,28 @@ def empreinte_fichier(chemin: str, contenu: bytes | None = None) -> str:
             _empreintes.clear()
         _empreintes[cle] = empreinte
     return empreinte
+
+
+def lire_fichier(chemin: str) -> bytes:
+    with open(chemin, "rb") as f:
+        return f.read()
+
+
+def fiche_du_chemin(chemin: str) -> dict | None:
+    """Fiche d'un PPTX stocké. À la première fiche, le fichier est lu UNE fois
+    pour l'empreinte, le format et le lancement (même contenu pour les trois) ;
+    ensuite, ni relu ni rehaché. OSError si le fichier a disparu."""
+    lu: list[bytes] = []
+
+    def lire() -> bytes:
+        if not lu:
+            lu.append(lire_fichier(chemin))
+        return lu[0]
+    st = os.stat(chemin)
+    empreinte = _empreintes.get((chemin, st.st_mtime_ns, st.st_size))
+    if empreinte is None:
+        empreinte = empreinte_fichier(chemin, lire())
+    return fiche_par_empreinte(empreinte, lire)
 
 
 def page_original(file_hash: str, n: int) -> bytes | None:

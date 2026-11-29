@@ -182,7 +182,7 @@ async def _fichier_recu(file: "UploadFile | None", upload_id: str,
     if upload_id:
         trouve = await run_in_threadpool(depots.lire, upload_id, user.id)
         if trouve is None:
-            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+            raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
         return trouve
     if file is None or not hasattr(file, "read"):
         raise HTTPException(status_code=400, detail="Aucun fichier reçu.")
@@ -235,24 +235,25 @@ async def _depot_pptx(upload_id: str, user: "User") -> str | None:
     410 si le dépôt a expiré ou appartient à un autre compte."""
     trouve = await run_in_threadpool(depots.localiser, upload_id, user.id)
     if trouve is None:
-        raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
     nom, chemin = trouve
     ext = nom.split(".")[-1].lower() if "." in nom else ""
     try:
         trop_gros = os.path.getsize(chemin) > MAX_FILE_SIZE
     except OSError:
-        raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
     return chemin if ext == "pptx" and not trop_gros else None
 
 
-def _lire_depot(chemin: str) -> bytes:
-    with open(chemin, "rb") as f:
-        return f.read()
+_DEPOT_PERDU = "Fichier déposé introuvable ou expiré."
 
 
 def _fiche_du_depot(chemin: str) -> dict:
-    from app.services.office import empreinte_fichier, fiche_par_empreinte
-    fiche = fiche_par_empreinte(empreinte_fichier(chemin), lambda: _lire_depot(chemin))
+    from app.services.office import fiche_du_chemin
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # purgé entre la vérification et la lecture
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
     return fiche if fiche is not None else {"entier": True}
 
 
@@ -279,7 +280,10 @@ async def preview_page(n: int, upload_id: str = Query(...),
     chemin = await _depot_pptx(upload_id, current_user)
     if chemin is None:
         raise HTTPException(status_code=404, detail="Page introuvable.")
-    empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
     data = await run_in_threadpool(page_original, empreinte, n)
     if data is None:
         raise HTTPException(status_code=404, detail="Page pas encore prête.")

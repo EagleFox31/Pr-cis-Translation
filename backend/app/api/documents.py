@@ -678,10 +678,13 @@ def _fiche_du_fichier(chemin: str, ext: str) -> dict:
     """Le fichier n'est relu qu'à la première fiche ou pour lancer la
     conversion : l'empreinte est gardée par (chemin, date, taille), le
     format du deck par empreinte."""
-    from app.services.office import empreinte_fichier, fiche_par_empreinte
+    from app.services.office import fiche_du_chemin
     if ext != "pptx":
         return {"entier": True}
-    fiche = fiche_par_empreinte(empreinte_fichier(chemin), lambda: _lire(chemin))
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # effacé entre la vérification et la lecture
+        raise HTTPException(status_code=404, detail="Original introuvable.")
     return fiche if fiche is not None else {"entier": True}
 
 
@@ -705,7 +708,10 @@ async def original_page(doc_id: str, n: int, user: User = Depends(require_auth),
     chemin, ext = await _original_stocke(doc_id, user, db)
     if ext != "pptx":
         raise HTTPException(status_code=404, detail="Page introuvable.")
-    empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=404, detail="Original introuvable.")
     data = await run_in_threadpool(page_original, empreinte, n)
     if data is None:
         raise HTTPException(status_code=404, detail="Page pas encore prête.")

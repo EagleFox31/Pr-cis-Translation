@@ -11,6 +11,7 @@ Requiert la base PostgreSQL (comme le reste du backend).
 """
 from __future__ import annotations
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -220,6 +221,69 @@ def test_service(ok, faux: FauxLibreOffice):
     f = office.fiche_original(deck_c, "pptx")
     ok("ECHEC  relancé après la pause, puis réussi",
        f["pretes"] == list(range(1, 22)) and f["echec"] is False, f["pretes"])
+
+    # Pause après un échec : le fichier n'est pas relu ; relu une fois ensuite.
+    faux.panne = True
+    deck_f = _deck(21, graine="F")
+    hf = get_file_hash(deck_f)
+    lus_f = []
+
+    def lire_f():
+        lus_f.append(1)
+        return deck_f
+    office.fiche_par_empreinte(hf, lire_f)
+    _fin_conversion(hf)
+    for _ in range(3):
+        f = office.fiche_par_empreinte(hf, lire_f)
+    ok("SONDAGE  pause après échec : aucune relecture, échec signalé",
+       len(lus_f) == 1 and f["echec"] is True, len(lus_f))
+    faux.panne = False
+    office._echecs[hf] -= office._PAUSE_APRES_ECHEC + 1
+    office.fiche_par_empreinte(hf, lire_f)
+    _fin_conversion(hf)
+    f = office.fiche_par_empreinte(hf, lire_f)
+    ok("SONDAGE  pause écoulée : relu une seule fois, puis complet",
+       len(lus_f) == 2 and f["pretes"] == list(range(1, 22)), len(lus_f))
+
+    # Diapositive comptée mais jamais rendue : le total suit le PDF obtenu,
+    # la conversion n'est pas relancée à chaque sondage.
+    w, ht = office._formats[hd][1:]
+    office._formats[hd] = (24, w, ht)
+    lectures.clear()
+    office.fiche_par_empreinte(hd, lire_d)
+    _fin_conversion(hd)
+    for _ in range(3):
+        f = office.fiche_par_empreinte(hd, lire_d)
+    ok("ORPHELINE  total recalé sur le PDF, plus de relance",
+       f["total"] == 23 and f["pretes"] == list(range(1, 24)) and len(lectures) == 1
+       and hd not in office._conversions, f"{f['total']} {len(lectures)}")
+
+    # Par chemin : une seule lecture à la 1re fiche (empreinte, format et
+    # lancement), aucune ensuite ; fichier réécrit = nouvelle empreinte.
+    dossier = tempfile.mkdtemp(prefix="fiche-")
+    chemin = os.path.join(dossier, "x.pptx")
+    deck_g, deck_h = _deck(21, graine="G"), _deck(22, graine="H")
+    with open(chemin, "wb") as fh:
+        fh.write(deck_g)
+    lus_c, lire_vrai = [], office.lire_fichier
+    office.lire_fichier = lambda p: lus_c.append(p) or lire_vrai(p)
+    try:
+        f1 = office.fiche_du_chemin(chemin)
+        n1 = len(lus_c)
+        _fin_conversion(f1["empreinte"])
+        office.fiche_du_chemin(chemin)
+        n2 = len(lus_c)
+        with open(chemin, "wb") as fh:
+            fh.write(deck_h)
+        f3 = office.fiche_du_chemin(chemin)
+        _fin_conversion(f3["empreinte"])
+    finally:
+        office.lire_fichier = lire_vrai
+    ok("CHEMIN  1re fiche : une lecture ; sondage suivant : aucune", n1 == 1 and n2 == 1, f"{n1} {n2}")
+    ok("CHEMIN  fichier réécrit : relu, nouvelle empreinte",
+       len(lus_c) == 2 and f3["empreinte"] == get_file_hash(deck_h) and f3["total"] == 22,
+       f"{len(lus_c)} {f3['total']}")
+    shutil.rmtree(dossier, ignore_errors=True)
     return deck
 
 
@@ -325,24 +389,43 @@ async def test_routes(ok, deck: bytes, tmp):
 
             # Sondages répétés : ni relecture du fichier ni nouveau hachage.
             import app.api.documents as api_documents
-            import app.api.translate as api_translate
             lus, hachages = [], []
-            lire_doc, lire_dep, hacher = (api_documents._lire, api_translate._lire_depot,
-                                          office.get_file_hash)
+            lire_doc, lire_vrai, hacher = (api_documents._lire, office.lire_fichier,
+                                           office.get_file_hash)
             api_documents._lire = lambda p: lus.append(p) or lire_doc(p)
-            api_translate._lire_depot = lambda p: lus.append(p) or lire_dep(p)
+            office.lire_fichier = lambda p: lus.append(p) or lire_vrai(p)
             office.get_file_hash = lambda b: hachages.append(1) or hacher(b)
             try:
                 for _ in range(4):
                     a = c.get(base, headers=h)
                     b = c.get(f"/api/preview/pages?upload_id={depot}", headers=h)
                     p = c.get(f"/api/preview/pages/3?upload_id={depot}", headers=h)
+                ok("SONDAGE  routes : 4 sondages sans relecture ni hachage",
+                   a.status_code == b.status_code == p.status_code == 200
+                   and not lus and not hachages, f"{len(lus)} lectures, {len(hachages)} hachages")
+                # Nouveau dépôt : lu une seule fois à la 1re fiche (la conversion
+                # lancée hache de son côté pour son propre cache : 2 au plus).
+                neuf = depots.creer(moi.id, "neuf.pptx",
+                                    lambda q: open(q, "wb").write(_deck(21, graine="N")))
+                r = c.get(f"/api/preview/pages?upload_id={neuf}", headers=h)
+                ok("SONDAGE  1re fiche d'un dépôt : une lecture",
+                   r.status_code == 200 and len(lus) == 1 and len(hachages) <= 2,
+                   f"{r.status_code} {len(lus)} lectures, {len(hachages)} hachages")
+                _fin_conversion(r.json().get("empreinte", ""))
             finally:
-                api_documents._lire, api_translate._lire_depot = lire_doc, lire_dep
+                api_documents._lire, office.lire_fichier = lire_doc, lire_vrai
                 office.get_file_hash = hacher
-            ok("SONDAGE  routes : 4 sondages sans relecture ni hachage",
-               a.status_code == b.status_code == p.status_code == 200
-               and not lus and not hachages, f"{len(lus)} lectures, {len(hachages)} hachages")
+
+            # Dépôt expiré dont l'empreinte est en cache : la page est refusée.
+            meta = os.path.join(depots.DOSSIER, depot, "meta.json")
+            with open(meta, encoding="utf-8") as fh:
+                m = json.load(fh)
+            m["cree"] -= depots.CONSERVATION_S + 1
+            with open(meta, "w", encoding="utf-8") as fh:
+                json.dump(m, fh)
+            r = c.get(f"/api/preview/pages/3?upload_id={depot}", headers=h)
+            ok("DEPOT  page d'un dépôt expiré (empreinte en cache) : 410", r.status_code == 410,
+               r.status_code)
     finally:
         async with async_session() as db:
             for i in ids:
