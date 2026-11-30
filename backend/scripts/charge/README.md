@@ -10,7 +10,7 @@ Ils ne doivent jamais viser la production ni le vrai DeepSeek.
 
 Variables utiles :
 - `CHARGE_ENV` : le `.env` à utiliser (par défaut `backend/.env`).
-- `CHARGE_MDP` : le mot de passe des comptes de test.
+- `CHARGE_MDP` : le mot de passe des comptes de test. Sans elle, un mot de passe est tiré au hasard une fois et gardé dans `donnees/mdp.txt` (exclu du dépôt).
 - `CHARGE_PYTHON` : l'interpréteur que lance `campagne.ps1`.
 
 ## Lancer
