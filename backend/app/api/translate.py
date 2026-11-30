@@ -9,6 +9,7 @@ l'application, flux SSE compris, qui se fige.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import os
@@ -35,7 +36,9 @@ from app.models import (Document, User, get_plan_page_limit,
                         get_plan_priority, get_plan_storage,
                         get_plan_monthly_pages, is_paid_plan,
                         KIND_CREDITS, KIND_FREE_OFFER, KIND_PLAN)
-from app.rate_limit import verify_api_key
+from app.config import (LIMITE_APERCU_PDF, LIMITE_ENVOI, LIMITE_SUIVI,
+                        LIMITE_TRADUCTION)
+from app.rate_limit import limite, verify_api_key
 from app.services.documents import acces_archive, FORMATS_LIBRES
 from app.services.documents import (build_job_paths, cap_pages_for_plan,
                                     count_pages, pages_avec_texte, pages_faites,
@@ -58,10 +61,33 @@ from app.services.translation_runner import (run_pdf_v2_job,
                                              run_pptx_progressive_job,
                                              run_translation_job,
                                              run_xlsx_progressive_job,
+                                             _poser_original, _preparer_original,
                                              _sauver_original)
 from app.services.trial_preview import rasterize_for_trial
 
 router = APIRouter(tags=["Traduction"])
+
+
+# Brouillons d'original écrits pendant une demande de traduction : effacés à la
+# fin de la demande quoi qu'il arrive (refus, erreur). Un brouillon déjà renommé
+# en original n'existe plus et n'est pas touché.
+_BROUILLONS: contextvars.ContextVar[list] = contextvars.ContextVar("brouillons")
+
+
+def _efface_brouillons(f):
+    @functools.wraps(f)
+    async def enveloppe(*args, **kwargs):
+        jeton = _BROUILLONS.set([])
+        try:
+            return await f(*args, **kwargs)
+        finally:
+            for chemin in _BROUILLONS.get():
+                try:
+                    os.remove(chemin)
+                except OSError:
+                    pass
+            _BROUILLONS.reset(jeton)
+    return enveloppe
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -163,6 +189,7 @@ _conversions_par_compte: dict = {}
 
 
 @router.post("/api/upload")
+@limite(LIMITE_ENVOI)
 async def upload_endpoint(
     request: Request,
     nom: str = "",
@@ -272,11 +299,35 @@ async def upload_endpoint(
 
 
 async def _fichier_recu(file: "UploadFile | None", upload_id: str,
-                        user: "User") -> tuple[str, bytes]:
+                        user: "User", request: "Request | None" = None,
+                        db=None) -> tuple[str, bytes]:
     """(nom, contenu) du fichier : relu depuis le dépôt (`upload_id`) ou reçu
     avec la requête (ancien envoi direct, gardé en repli). 410 si le dépôt a
-    expiré : le navigateur renvoie alors le fichier lui-même."""
+    expiré : le navigateur renvoie alors le fichier lui-même.
+
+    Avant de lire, la requête prend sa part du budget des lectures
+    (`memoire.lectures`), rendue une fois la réponse envoyée (middleware
+    `rendre_lectures`). Si elle doit attendre, elle rend d'abord sa connexion à
+    la base (commit : la session n'expire pas ses objets). 503 si l'attente
+    dépasse LECTURES_ATTENTE_MAX_S."""
     upload_id = upload_id if isinstance(upload_id, str) else ""
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict):
+        if upload_id:
+            connu = await run_in_threadpool(depots.taille, upload_id, user.id)
+            if connu is None:
+                raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+            nom, octets = connu
+        else:
+            nom = getattr(file, "filename", "") or ""
+            octets = getattr(file, "size", 0) or 0
+        avant = db.commit if db is not None and hasattr(db, "commit") else None
+        try:
+            rendre = await memoire.lectures.prendre(memoire.besoin_lecture(nom, octets), avant)
+        except memoire.SaturationLecture as e:
+            raise HTTPException(status_code=503, detail="service_sature",
+                                headers={"Retry-After": str(e.attente)})
+        scope.setdefault("liberations", []).append(rendre)
     if upload_id:
         trouve = await run_in_threadpool(depots.lire, upload_id, user.id)
         if trouve is None:
@@ -292,6 +343,7 @@ async def _fichier_recu(file: "UploadFile | None", upload_id: str,
 
 
 @router.post("/api/preview/pdf")
+@limite(LIMITE_APERCU_PDF)
 async def preview_pdf_endpoint(
     request: Request,
     file: UploadFile | None = File(None),
@@ -301,13 +353,14 @@ async def preview_pdf_endpoint(
     # elle ne « protège » rien. Sans JWT, cet endpoint était une ferme de
     # conversion LibreOffice ouverte à n'importe qui sur Internet.
     current_user: "User" = Depends(require_auth),
+    db: "AsyncSession" = Depends(get_db),
 ):
     """Convertit un document (DOCX/PPTX/TXT) en PDF pour l'aperçu côté client.
     Les PDF sont renvoyés tels quels. La conversion ne change pas le fichier
     téléchargeable, elle ne sert qu'à un rendu exact dans le viewer."""
     verify_api_key(x_api_key)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    filename, file_bytes = await _fichier_recu(file, upload_id, current_user, request, db)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté pour l'aperçu : .{ext}")
@@ -406,18 +459,21 @@ def _analyse_images(file_bytes: bytes, ext: str):
 
 
 @router.post("/api/translate/analyse")
+@limite(LIMITE_APERCU_PDF)
 async def analyse_endpoint(
+    request: Request,
     file: UploadFile | None = File(None),
     upload_id: str = Form(""),
     x_api_key: str = Header(None),
     current_user: "User" = Depends(require_auth),
+    db: "AsyncSession" = Depends(get_db),
 ):
     """Compte les pages et les images du document, avant le lancement. Aucune
     image n'est lue ici : celles à texte le sont pendant la traduction, puis
     proposées au client (option D1). Ne traduit ni ne débite rien."""
     verify_api_key(x_api_key)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    filename, file_bytes = await _fichier_recu(file, upload_id, current_user, request, db)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté : .{ext}")
@@ -433,6 +489,8 @@ async def analyse_endpoint(
 
 
 @router.post("/api/translate")
+@limite(LIMITE_TRADUCTION)
+@_efface_brouillons
 async def translate_endpoint(
     request: Request,
     response: Response,
@@ -491,7 +549,7 @@ async def translate_endpoint(
 
     quality = qualite_autorisee(quality, precise, current_user)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    filename, file_bytes = await _fichier_recu(file, upload_id, current_user, request, db)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté : .{ext}")
@@ -666,6 +724,16 @@ async def translate_endpoint(
             anti_abus.set_cookie(rep, signals)
         return rep
 
+    # Empreinte et brouillon de l'original AVANT le verrou du compte : sur un
+    # gros fichier, ces deux passes sur les octets tenaient le verrou plusieurs
+    # secondes et faisaient attendre les autres demandes du même compte.
+    file_hash = await run_in_threadpool(get_file_hash, file_bytes)
+    job_dir, lang_dir = build_job_paths(file_hash, target_lang)
+    original_path = os.path.join(job_dir, f"original.{ext}")
+    brouillon = await run_in_threadpool(_preparer_original, original_path, file_bytes)
+    if brouillon:
+        _BROUILLONS.get().append(brouillon)
+
     # Verrou pessimiste sur la ligne User : compter puis insérer est un
     # lire-puis-écrire. Sans lock, deux requêtes simultanées du même compte
     # liraient le même solde et passeraient toutes deux. Le lock tient jusqu'au
@@ -692,7 +760,6 @@ async def translate_endpoint(
     reprise = None
     if resume_of and not debug_mode:
         reprise = await db.get(Document, resume_of, with_for_update=True)
-        file_hash = await run_in_threadpool(get_file_hash, file_bytes)
         # Document archivé (sans stockage, plus de 30 jours) : refus explicite,
         # jamais une traduction neuve facturée en silence (étude Nouveautés §11).
         if (reprise is not None and reprise.user_id == locked.id
@@ -902,12 +969,9 @@ async def translate_endpoint(
     ptok = pages_token(pages_set)
     psuffix = f"_{ptok}" if ptok else ""
 
-    file_hash = await run_in_threadpool(get_file_hash, file_bytes)
     safe_name = sanitize_filename(filename)
-    job_dir, lang_dir = build_job_paths(file_hash, target_lang)
     os.makedirs(lang_dir, exist_ok=True)
 
-    original_path = os.path.join(job_dir, f"original.{ext}")
     extraction_path = os.path.join(job_dir, f"extraction{psuffix}.json")
     # LA traduction persistante — la sortie DeepSeek, seule chose coûteuse à
     # reconstituer. Pour le PDF, c'est le JSON du moteur v2 (texte + décisions
@@ -987,7 +1051,7 @@ async def translate_endpoint(
         # L'original est posé ICI, pas par le worker : un job mis en pause ou
         # annulé avant de démarrer doit rester reprenable, donc avoir son
         # original sur disque (la reprise le relit).
-        await run_in_threadpool(_sauver_original, original_path, file_bytes)
+        await run_in_threadpool(_poser_original, original_path, file_bytes, brouillon)
         document_id = await _save_document_for_user(
                                       current_user, db, job_id, filename,
                                       target_lang, original_path, len(file_bytes),
@@ -1017,8 +1081,14 @@ async def translate_endpoint(
     # Reposé après l'enregistrement : la suppression par un autre compte d'un
     # document de même empreinte a pu purger l'original entre-temps (sans effet
     # s'il est là). Le premier appel reste nécessaire : s'il échoue, aucun
-    # document n'est enregistré.
-    await run_in_threadpool(_sauver_original, original_path, file_bytes)
+    # document n'est enregistré. Son échec ici n'arrête plus la demande : le
+    # document est déjà débité, et un job jamais soumis le laisserait
+    # « translating » pour toujours. Soumis quand même, le job ne trouve pas
+    # l'original, se ferme en erreur et rembourse (`_relire_original`).
+    try:
+        await run_in_threadpool(_sauver_original, original_path, file_bytes)
+    except Exception as e:
+        logger.error("Job %s : original non reposé (%s) : %s", job_id, original_path, e)
 
     # File de PRIORITÉ, plus de thread lancé à la volée : l'ordonnanceur place le
     # job selon le niveau du plan (admin > pro > starter > gratuit) et le fait
@@ -1193,9 +1263,11 @@ async def _droit_au_clair(job: dict, user: "User", db: AsyncSession) -> bool:
 
 
 @router.get("/api/translate/partial/{job_id}")
+@limite(LIMITE_SUIVI)
 async def translation_partial(job_id: str, x_api_key: str = Header(None),
                               current_user: "User" = Depends(require_auth),
-                              db: AsyncSession = Depends(get_db)):
+                              db: AsyncSession = Depends(get_db),
+                              request: Request = None):
     """PDF PARTIEL d'un job v2 en cours : contient les pages 1..k déjà
     traduites (réécrit atomiquement après chaque page). Le client le recharge
     à chaque événement `page done` pour afficher la traduction au fil de l'eau."""
@@ -1255,9 +1327,11 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
 
 
 @router.get("/api/translate/result/{job_id}")
+@limite(LIMITE_SUIVI)
 async def translation_result(job_id: str, x_api_key: str = Header(None),
                              current_user: "User" = Depends(require_auth),
-                             db: AsyncSession = Depends(get_db)):
+                             db: AsyncSession = Depends(get_db),
+                             request: Request = None):
     """Retourne le fichier traduit une fois le job terminé.
 
     TÉLÉCHARGEMENT RÉSERVÉ AUX PLANS PAYANTS (décision produit). Le verrou

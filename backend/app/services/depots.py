@@ -52,6 +52,22 @@ def creer(user_id: int, nom: str, flux_vers) -> str:
     return depot_id
 
 
+def taille(depot_id: str, user_id: int) -> tuple[str, int] | None:
+    """(nom, taille en octets) du dépôt, sans le lire ; None dans les mêmes cas
+    que `lire`. Sert à estimer la mémoire d'une lecture avant de la faire."""
+    dossier = _chemin(depot_id)
+    if not dossier:
+        return None
+    try:
+        with open(os.path.join(dossier, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("user_id") != user_id or time.time() - meta.get("cree", 0) > CONSERVATION_S:
+            return None
+        return meta.get("nom") or "", os.stat(os.path.join(dossier, "fichier")).st_size
+    except (OSError, ValueError):
+        return None
+
+
 def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
     """(nom, contenu) du dépôt, ou None s'il n'existe plus, a expiré ou
     appartient à un autre compte (même réponse : on ne dit pas lequel)."""

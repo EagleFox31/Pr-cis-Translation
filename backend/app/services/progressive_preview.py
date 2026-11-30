@@ -197,6 +197,9 @@ def ecrire_atomiquement(chemin: str, donnees: bytes) -> None:
                 return
             except PermissionError:
                 time.sleep(0.1)
+        # Toujours refusé : l'appelant doit le savoir (un original absent ne
+        # passe pas pour posé), et le temporaire ne doit pas rester.
+        raise PermissionError(f"Remplacement refusé : {chemin}")
     except BaseException:
         # Disque plein : le temporaire à moitié écrit ne doit pas rester.
         try:

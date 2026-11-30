@@ -48,6 +48,12 @@ from pptx.util import Inches                              # noqa: E402
 
 from engines.pptx.engine import PPTXTranslatorEngine, NAMESPACES  # noqa: E402
 
+# Ces routes sont appelées en direct, sans requête HTTP : la limite de débit
+# (qui en exige une) est coupée ici ; test_limite_debit la couvre.
+from app.rate_limit import limiter as _limiter  # noqa: E402
+if _limiter is not None:
+    _limiter.enabled = False
+
 NB_SLIDES = 12
 
 

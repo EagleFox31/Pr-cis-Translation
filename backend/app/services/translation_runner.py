@@ -29,6 +29,7 @@ import re
 import shutil
 import tempfile
 import threading
+import uuid
 
 import fitz
 
@@ -550,6 +551,53 @@ def _sauver_original(original_path: str, file_bytes: bytes) -> None:
     if not file_bytes:
         raise ValueError("Fichier source vide : il doit être renvoyé.")
     ecrire_atomiquement(original_path, file_bytes)
+
+
+def _original_complet(original_path: str, taille: int) -> bool:
+    try:
+        return taille > 0 and os.path.getsize(original_path) == taille
+    except OSError:
+        return False
+
+
+def _preparer_original(original_path: str, file_bytes: bytes) -> str | None:
+    """Écrit l'original dans un brouillon, AVANT le verrou du compte.
+
+    Écrire 100 Mo sous le verrou faisait attendre toutes les autres demandes du
+    même compte. Le brouillon vit à la racine du magasin, hors des dossiers de
+    job : le ménage ne purge que ces dossiers, et un brouillon n'est cité par
+    aucun document. Rend None si l'original est déjà complet (rien à écrire).
+    """
+    if not file_bytes or _original_complet(original_path, len(file_bytes)):
+        return None
+    job_dir = os.path.dirname(original_path)
+    magasin = os.path.dirname(job_dir)
+    os.makedirs(magasin, exist_ok=True)
+    brouillon = os.path.join(
+        magasin, f"{os.path.basename(job_dir)}.{uuid.uuid4().hex}.part")
+    with open(brouillon, "wb") as f:
+        f.write(file_bytes)
+    return brouillon
+
+
+def _poser_original(original_path: str, file_bytes: bytes, brouillon: str | None) -> None:
+    """Sous le verrou : un renommage du brouillon au lieu d'une écriture complète.
+
+    Brouillon absent ou renommage refusé (fichier ouvert sous Windows) :
+    l'écriture complète d'avant, qui sait attendre et ne laisse jamais
+    d'original incomplet.
+    """
+    # Une purge concurrente a pu effacer le dossier du job (encore cité par
+    # aucun document) : il est recréé avant de poser l'original.
+    os.makedirs(os.path.dirname(original_path), exist_ok=True)
+    if (brouillon and not _original_complet(original_path, len(file_bytes))
+            and os.path.exists(brouillon)):
+        try:
+            os.replace(brouillon, original_path)
+            return
+        except OSError:
+            pass
+    _sauver_original(original_path, file_bytes)
 
 
 # ── Reprise PPTX : chaque diapositive traduite est gardée dès qu'elle est finie ─

@@ -8,7 +8,7 @@ import time
 import unicodedata
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import Response
 from fastapi.responses import JSONResponse
 from typing import Literal
@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import TRANSLATIONS_DIR, logger
+from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
+from app.rate_limit import limite
 from app.services import avis_document, beta, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, usage
 from app.services.beta_meter import BetaCost
 from app.models.plans import get_plan_priority
@@ -444,6 +445,7 @@ async def get_document(
 # ── GET /documents/{id}/download ─────────────────────────────────────────────
 
 @router.get("/{doc_id}/download")
+@limite(LIMITE_DOCUMENTS)
 async def download_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -452,6 +454,8 @@ async def download_document(
     # payées (PDF, PowerPoint ; Word : PDF des pages payées). En dernier, comme
     # `as` sur /original.
     sans_libres: str | None = Query(None),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Téléchargement du fichier traduit (ou original si pas encore traduit).
 
@@ -624,6 +628,7 @@ async def regler_libres(
 # ── GET /documents/{id}/original ─────────────────────────────────────────────
 
 @router.get("/{doc_id}/original")
+@limite(LIMITE_DOCUMENTS)
 async def original_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -631,6 +636,8 @@ async def original_document(
     # EN DERNIER, comme `page` sur /preview : un paramètre inséré avant `user`
     # décalerait les appels POSITIONNELS existants (dont les tests).
     as_: str | None = Query(None, alias="as"),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Le fichier SOURCE, tel qu'il a été déposé — ou converti en PDF.
 
@@ -724,6 +731,7 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
 
 
 @router.get("/{doc_id}/preview")
+@limite(LIMITE_DOCUMENTS)
 async def preview_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -734,6 +742,8 @@ async def preview_document(
     # nouvel argument optionnel se met à la fin — la suite de tests l'a montré
     # avant que ça n'atteigne quiconque.
     page: int | None = None,
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Aperçu de la traduction — rastérisé et filigrané pour un plan d'essai.
 
@@ -942,10 +952,13 @@ def _invalider_rendu(trad: str) -> None:
 
 
 @router.get("/{doc_id}/images")
+@limite(LIMITE_DOCUMENTS)
 async def images_traduites(
     doc_id: str,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Images traduites du document, avec leur état (original ou traduite)."""
     doc = await _doc_traduit(db, user, doc_id)

@@ -22,8 +22,9 @@ import threading
 import time
 from typing import Callable
 
-from app.config import (COMPARTIMENT_RASTER_MAX, COMPARTIMENT_RENDUS_MAX, MEMOIRE_RASTER_MO,
-                        MEMOIRE_RENDU_MO, RENDUS_FOND_ATTENTE_MAX, logger)
+from app.config import (COMPARTIMENT_RASTER_MAX, COMPARTIMENT_RENDUS_MAX, LECTURES_ATTENTE_MAX_S,
+                        LECTURES_MAX_MO, MEMOIRE_RASTER_MO, MEMOIRE_RENDU_MO,
+                        RENDUS_FOND_ATTENTE_MAX, logger)
 
 _CGROUP = "/sys/fs/cgroup"
 MO = 1024 * 1024
@@ -274,6 +275,88 @@ async def attendre_async(besoin: int, quoi: str, arret: threading.Event | None =
         if resultat is not None:
             return resultat
         await asyncio.sleep(_PAS_S)
+
+
+# ── Lectures des fichiers reçus ──────────────────────────────────────────────
+#
+# L'aperçu, l'analyse et la traduction lisent le fichier reçu en mémoire. Dix
+# lectures simultanées d'un PowerPoint de 50 Mo, c'est déjà la moitié du
+# conteneur, avant tout travail. Chaque lecture retient donc une estimation
+# (taille × facteur du format) le temps de la requête, réponse envoyée comprise.
+# Une lecture qui n'entre pas attend, sans occuper de thread, puis renonce (503).
+# Une lecture seule entre toujours : sinon un gros fichier n'entrerait jamais.
+
+# Pic d'une lecture, en multiple de la taille du fichier : le contenu, plus sa
+# copie de travail ; un document Office se décompresse en XML (estimation à
+# confirmer par la mesure de charge).
+FACTEUR_LECTURE = {"pdf": 2, "txt": 2}
+FACTEUR_LECTURE_DEFAUT = 4
+
+
+def besoin_lecture(nom: str, taille: int) -> int:
+    ext = os.path.splitext(nom or "")[1].lower().lstrip(".")
+    return max(0, int(taille or 0)) * FACTEUR_LECTURE.get(ext, FACTEUR_LECTURE_DEFAUT)
+
+
+class SaturationLecture(Exception):
+    """Trop de lectures en cours : la requête renonce après l'attente maximale.
+    `attente` : secondes conseillées avant de réessayer."""
+
+    def __init__(self, attente: int):
+        super().__init__("service_sature")
+        self.attente = attente
+
+
+class _Lectures:
+    def __init__(self):
+        self.en_cours = 0       # octets retenus par les lectures admises
+        self.nombre = 0
+
+    def _admissible(self, besoin: int) -> bool:
+        if self.nombre == 0:
+            return True
+        if LECTURES_MAX_MO is not None and self.en_cours + besoin > LECTURES_MAX_MO * MO:
+            return False
+        libre = disponible()
+        return libre is None or libre >= besoin
+
+    async def prendre(self, besoin: int, avant_attente: Callable | None = None,
+                      max_s: float | None = None) -> Callable[[], None]:
+        """Admet une lecture de `besoin` octets, en attendant au besoin.
+        `avant_attente` (coroutine ou fonction) est appelée une fois, juste
+        avant d'attendre : elle rend ce que la requête tient inutilement
+        (connexion à la base). Rend `rendre()`, à appeler une fois la réponse
+        envoyée ; un second appel est sans effet."""
+        if not self._admissible(besoin):
+            if avant_attente is not None:
+                r = avant_attente()
+                if asyncio.iscoroutine(r):
+                    await r
+            delai = LECTURES_ATTENTE_MAX_S if max_s is None else max_s
+            fin = time.monotonic() + delai
+            while not self._admissible(besoin):
+                if time.monotonic() >= fin:
+                    logger.warning(f"[MEMOIRE] lecture de {besoin // MO} Mo refusée : "
+                                   f"{self.nombre} en cours ({self.en_cours // MO} Mo)")
+                    raise SaturationLecture(max(1, int(delai)))
+                await asyncio.sleep(_PAS_S)
+        self.en_cours += besoin
+        self.nombre += 1
+        reserver(besoin)
+        rendu = False
+
+        def rendre() -> None:
+            nonlocal rendu
+            if rendu:
+                return
+            rendu = True
+            self.en_cours -= besoin
+            self.nombre -= 1
+            liberer(besoin)
+        return rendre
+
+
+lectures = _Lectures()
 
 
 # ── Compartiments : travaux lourds hors traduction ───────────────────────────

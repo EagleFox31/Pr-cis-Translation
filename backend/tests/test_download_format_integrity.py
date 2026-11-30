@@ -45,6 +45,12 @@ from app.api.documents import (                           # noqa: E402
     STORAGE_BASE, download_document, preview_document,
 )
 
+# Ces routes sont appelées en direct, sans requête HTTP : la limite de débit
+# (qui en exige une) est coupée ici ; test_limite_debit la couvre.
+from app.rate_limit import limiter as _limiter  # noqa: E402
+if _limiter is not None:
+    _limiter.enabled = False
+
 _eng = create_async_engine(DATABASE_URL, poolclass=NullPool)
 async_session = async_sessionmaker(_eng, class_=AsyncSession,
                                    expire_on_commit=False)

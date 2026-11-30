@@ -218,6 +218,24 @@ LIBREOFFICE_FILE_MAX: int | None = (int(_lo_max) or None) if _lo_max.isdigit() e
 # ancien est écarté (il se refera à la demande). none/0 = aucune limite.
 _fond_max = (os.getenv("RENDUS_FOND_ATTENTE_MAX") or "8").strip().lower()
 RENDUS_FOND_ATTENTE_MAX: int | None = (int(_fond_max) or None) if _fond_max.isdigit() else None
+# Limites de débit par compte (sinon par adresse IP), au format slowapi
+# (« 10/minute »). Vide ou « none » = aucune limite. Au-delà : 429 + Retry-After.
+def _limite(nom: str) -> str | None:
+    v = (os.getenv(nom) or "").strip()
+    return None if v.lower() in ("", "none", "0") else v
+LIMITE_ENVOI = _limite("LIMITE_ENVOI")              # /upload
+LIMITE_APERCU_PDF = _limite("LIMITE_APERCU_PDF")    # /preview/pdf et /analyse
+LIMITE_TRADUCTION = _limite("LIMITE_TRADUCTION")    # /translate (y compris l'envoi direct)
+LIMITE_SUIVI = _limite("LIMITE_SUIVI")              # /partial et /result
+LIMITE_DOCUMENTS = _limite("LIMITE_DOCUMENTS")      # téléchargement, original, aperçu, images
+# Budget des lectures de fichiers reçus (aperçu, analyse, traduction) : mémoire
+# totale (Mo) que les lectures simultanées peuvent retenir. Vide/none/0 = aucune
+# limite (seule la mémoire mesurée du conteneur borne alors). Une lecture qui
+# n'entre pas attend au plus LECTURES_ATTENTE_MAX_S secondes, puis 503.
+_lect_max = (os.getenv("LECTURES_MAX_MO") or "").strip().lower()
+LECTURES_MAX_MO: int | None = (int(_lect_max) or None) if _lect_max.isdigit() else None
+_lect_att = (os.getenv("LECTURES_ATTENTE_MAX_S") or "30").strip()
+LECTURES_ATTENTE_MAX_S: float = float(_lect_att) if _lect_att.replace(".", "", 1).isdigit() else 30.0
 # Mémoire estimée retenue par un travail des compartiments (voir services/memoire.py).
 MEMOIRE_RENDU_MO = max(1, int(os.getenv("MEMOIRE_RENDU_MO", "200")))
 MEMOIRE_RASTER_MO = max(1, int(os.getenv("MEMOIRE_RASTER_MO", "100")))

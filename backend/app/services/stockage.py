@@ -91,6 +91,16 @@ def balayer_magasin(references: set[str], version_moteur: str,
 
     for nom in os.listdir(magasin):
         racine = os.path.join(magasin, nom)
+        # Brouillon d'original d'une demande interrompue (processus arrêté) :
+        # la demande l'efface elle-même sinon. Une heure laisse finir la plus
+        # lente des demandes encore en cours.
+        if nom.endswith(".part") and os.path.isfile(racine):
+            try:
+                if maintenant - os.path.getmtime(racine) > 3600:
+                    os.remove(racine)
+            except OSError:
+                pass
+            continue
         if not _RACINE_JOB.match(nom) or not os.path.isdir(racine):
             continue
         prefixe = os.path.normcase(os.path.realpath(racine)) + os.sep
@@ -123,6 +133,15 @@ def balayer_magasin(references: set[str], version_moteur: str,
                     if (m["version"] != version_moteur or f.endswith(".tmp")
                             or not os.path.isfile(trad)):
                         _effacer(chemin, compte, "rendus")
+                elif f.endswith(".tmp"):
+                    # Temporaire d'`ecrire_atomiquement` laissé par un processus
+                    # arrêté en pleine écriture. Une heure laisse finir toute
+                    # écriture encore en cours.
+                    try:
+                        if maintenant - os.path.getmtime(chemin) > 3600:
+                            _effacer(chemin, compte, "sorties_job")
+                    except OSError:
+                        pass
                 elif _TRADUCTION.match(f) and cle not in refs:
                     try:
                         age = maintenant - os.path.getmtime(chemin)
