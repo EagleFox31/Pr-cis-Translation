@@ -16,6 +16,16 @@ services:
       # 1 Go pour tout le backend : deux diapositives de front au lieu de
       # quatre, sinon un gros PPTX fait tuer le processus par le noyau.
       PPTX_SLIDE_WORKERS: ${PPTX_SLIDE_WORKERS:-2}
+      # Valeurs mesurées pour ce conteneur de 1 Go (docs/mesure-charge.md,
+      # lot 3). Une valeur de backend/.env l'emporte ; « none » = aucune limite.
+      # 300 Mo de lectures : 10 envois de 99 Mo culminent à 517 Mo, aussi vite
+      # qu'avec 400 Mo (624 Mo).
+      LECTURES_MAX_MO: ${LECTURES_MAX_MO:-300}
+      LIMITE_ENVOI: ${LIMITE_ENVOI:-10/minute}
+      LIMITE_TRADUCTION: ${LIMITE_TRADUCTION:-10/minute}
+      LIMITE_APERCU_PDF: ${LIMITE_APERCU_PDF:-20/minute}
+      LIMITE_SUIVI: ${LIMITE_SUIVI:-1200/minute}
+      LIMITE_DOCUMENTS: ${LIMITE_DOCUMENTS:-300/minute}
   web:
     mem_limit: 96m
     ports: !reset []
