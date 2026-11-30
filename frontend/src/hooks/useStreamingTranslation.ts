@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { authHeader, accessToken, refreshAccessToken } from '../services/api';
 import { postAvecFichier } from '../services/depot';
 import i18n from '../i18n';
+import { messageServeur } from '../lib/erreurServeur';
 import { deviceHeaders } from '../lib/device';
 import { phrasesAvis, TYPES_AVIS } from '../lib/avis';
 
@@ -12,6 +13,24 @@ const API_KEY = import.meta.env.VITE_API_KEY || '';
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 /** Reconnexions du flux d'événements avant de déclarer la connexion perdue. */
 const MAX_RECONNEXIONS = 5;
+/** Refus de débit (429) tolérés sur une lecture de suivi avant de rendre la réponse. */
+const ESSAIS_SUIVI = 5;
+
+/**
+ * GET de suivi (`/partial`, `/result`) qui patiente quand le serveur demande
+ * de ralentir : le délai `Retry-After` écoulé, la même lecture repart. Sans
+ * ça, un 429 sur le dernier partiel laissait l'aperçu en retard d'une page,
+ * et un 429 sur `/result` faisait passer une traduction réussie pour un échec.
+ */
+async function lireSuivi(url: string): Promise<Response> {
+  let res = await fetch(url, { headers: { 'X-API-Key': API_KEY, ...authHeader() } });
+  for (let essai = 0; res.status === 429 && essai < ESSAIS_SUIVI; essai++) {
+    const secondes = Math.min(30, Math.max(1, Number(res.headers.get('Retry-After')) || 2));
+    await new Promise((r) => setTimeout(r, secondes * 1000));
+    res = await fetch(url, { headers: { 'X-API-Key': API_KEY, ...authHeader() } });
+  }
+  return res;
+}
 
 export type StopMode = 'pause' | 'cancel';
 
@@ -172,9 +191,7 @@ export function useStreamingTranslation(deviceSignals = true) {
       if (st === 'copied') copied[n] = true;
     }
     try {
-      const res = await fetch(`${API_BASE}/api/translate/partial/${jobId}`, {
-        headers: { 'X-API-Key': API_KEY, ...authHeader() },
-      });
+      const res = await lireSuivi(`${API_BASE}/api/translate/partial/${jobId}`);
       if (res.status === 200) {
         // PPTX : le serveur DIT quelles pages ce fichier montre traduites.
         // On ne devine plus d'après les événements (un lot échoué laissait une
@@ -283,6 +300,7 @@ export function useStreamingTranslation(deviceSignals = true) {
             const detail = err.reason === 'beta_inactive' ? t('beta.inactive_error')
               : deviceLimit ? t('story.free_limit_device')
               : err.detail === 'service_sature' ? t('story.service_busy', { minutes })
+              : err.detail === 'trop_de_requetes' ? t('story.rate_limited', { minutes })
               : err.detail === 'stockage_requis' ? t('library.storage_required')
               : betaError ? t('beta.translation_error') : err.detail || err.error || t('story.error_default');
             const is402 = startRes.status === 402;
@@ -416,9 +434,7 @@ export function useStreamingTranslation(deviceSignals = true) {
                 es.close();
                 esRef.current = null;
                 try {
-                  const dlRes = await fetch(`${API_BASE}/api/translate/result/${job_id}`, {
-                    headers: { 'X-API-Key': API_KEY, ...authHeader() },
-                  });
+                  const dlRes = await lireSuivi(`${API_BASE}/api/translate/result/${job_id}`);
                   const filename = (msg.filename as string) ||
                     file.name.replace(/\.[^/.]+$/, '') + '_TRADUIT.' + file.name.split('.').pop();
 
@@ -437,9 +453,7 @@ export function useStreamingTranslation(deviceSignals = true) {
                   if (dlRes.status === 402) {
                     let blob = lastPartialRef.current;
                     try {
-                      const pr = await fetch(`${API_BASE}/api/translate/partial/${job_id}`, {
-                        headers: { 'X-API-Key': API_KEY, ...authHeader() },
-                      });
+                      const pr = await lireSuivi(`${API_BASE}/api/translate/partial/${job_id}`);
                       if (pr.status === 200) blob = await pr.blob();
                     } catch {
                       // réseau : on se rabat sur le dernier partiel connu
@@ -458,7 +472,7 @@ export function useStreamingTranslation(deviceSignals = true) {
                   }
                   if (!dlRes.ok) {
                     const err = await dlRes.json().catch(() => ({}));
-                    throw new Error(err.detail || i18n.t('common.download_failed'));
+                    throw new Error(messageServeur(err, i18n.t('common.download_failed')));
                   }
                   const blob = await dlRes.blob();
                   setState((s) => {

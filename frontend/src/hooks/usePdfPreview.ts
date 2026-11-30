@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { authHeader } from '../services/api';
-import { postAvecFichier } from '../services/depot';
+import { postAvecFichier, reessayerSiSature } from '../services/depot';
 import i18n from '../i18n';
+import { messageServeur } from '../lib/erreurServeur';
 
 // Pas de valeur de repli : une clé écrite ici part dans le dépôt, et le repli
 // rendait l'oubli de `VITE_API_KEY` invisible — tout marchait avec la clé
@@ -17,12 +18,12 @@ async function convertToPdf(data: Blob, ext: string): Promise<Blob> {
   // original déjà déposé n'est pas renvoyé : son identifiant suffit.
   // `authHeader()` obligatoire : le backend exige désormais une session pour
   // convertir (la clé d'API est publique, elle ne protège rien à elle seule).
-  const res = await postAvecFichier(`${API_BASE}/api/preview/pdf`, data, `preview.${ext}`, () => {}, {
+  const res = await reessayerSiSature(() => postAvecFichier(`${API_BASE}/api/preview/pdf`, data, `preview.${ext}`, () => {}, {
     headers: { 'X-API-Key': API_KEY, ...authHeader() },
-  });
+  }));
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Conversion PDF pour l\u2019aperçu échouée');
+    throw new Error(messageServeur(err, 'Conversion PDF pour l\u2019aperçu échouée'));
   }
   return res.blob();
 }
