@@ -114,9 +114,9 @@ DIAPOS_D_UN_COUP = 20
 # le TSA : 300–360 Mo par lot de 10 (docs/etude-apercu-original-par-page.md).
 DIAPOS_PAR_CONVERSION = 10
 # Le premier paquet, plus court : c'est lui qui fixe l'attente de la première
-# page au dépôt (seuil 15 s). TSA, LibreOffice à froid : 13,8 s avec 5 diapos
-# contre 15,7 s avec 10 (docs/etude-apercu-original-par-page.md, « Premier paquet de 5 »).
-DIAPOS_PREMIER_PAQUET = 5
+# page au dépôt (seuil 15 s). TSA, conversion seule : ~9,8 s avec une diapo
+# contre ~15,4 s avec 5 (docs/etude-apercu-original-par-page.md, « Premier paquet »).
+DIAPOS_PREMIER_PAQUET = 1
 
 
 def _paquets(total: int) -> list[tuple[int, int]]:

@@ -145,7 +145,7 @@ def test_service(ok, faux: FauxLibreOffice):
        and all(isinstance(v, int) for v in f["versions"].values()))
 
     ok("FIN  conversion terminée", _fin_conversion(h))
-    ok("FIN  une seule conversion pour deux lecteurs (3 paquets)", faux.appels == 3, faux.appels)
+    ok("FIN  une seule conversion pour deux lecteurs (4 paquets)", faux.appels == 4, faux.appels)
     f = office.fiche_original(deck, "pptx")
     ok("FIN  25 pages prêtes", f["pretes"] == list(range(1, 26)), f["pretes"])
     complet = open(os.path.join(office.PREVIEW_CACHE_DIR, f"{h}.pdf"), "rb").read()
@@ -158,7 +158,7 @@ def test_service(ok, faux: FauxLibreOffice):
     ok("FIN  chaque page identique au pixel au PDF entier",
        all(_pixels(office.page_original(h, n)) == _pixels(complet, n - 1) for n in range(1, 26)))
     ok("FIN  fiche relue : aucune nouvelle conversion",
-       h not in office._conversions and faux.appels == 3, faux.appels)
+       h not in office._conversions and faux.appels == 4, faux.appels)
 
     # Sondage : le fichier n'est lu qu'une fois (format + lancement), jamais
     # pendant ni après la conversion (audit, point 4).
@@ -653,12 +653,12 @@ def run() -> int:
 
     # Premier paquet court (première page vite au dépôt), puis paquets pleins.
     p = office._paquets
-    ok("paquets : 5 puis 10, sans trou ni chevauchement",
-       p(75)[:3] == [(1, 5), (6, 15), (16, 25)] and p(75)[-1] == (66, 75)
+    ok("paquets : 1 puis 10, sans trou ni chevauchement",
+       p(75)[:3] == [(1, 1), (2, 11), (12, 21)] and p(75)[-1] == (72, 75)
        and sum(f - d + 1 for d, f in p(75)) == 75, p(75))
-    ok("paquets : bords (0, 5, 6, 21 diapositives)",
-       p(0) == [] and p(5) == [(1, 5)] and p(6) == [(1, 5), (6, 6)]
-       and p(21) == [(1, 5), (6, 15), (16, 21)])
+    ok("paquets : bords (0, 1, 2, 21 diapositives)",
+       p(0) == [] and p(1) == [(1, 1)] and p(2) == [(1, 1), (2, 2)]
+       and p(21) == [(1, 1), (2, 11), (12, 21)])
     premier, plein = office.DIAPOS_PREMIER_PAQUET, office.DIAPOS_PAR_CONVERSION
     office.DIAPOS_PREMIER_PAQUET = office.DIAPOS_PAR_CONVERSION = 0
     try:
