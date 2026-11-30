@@ -37,6 +37,18 @@ class Limite(unittest.TestCase):
     def setUp(self):
         limiter.reset()
 
+    def test_valeur_mal_ecrite_arrete_le_demarrage(self):
+        from app.config import _limite
+        for valeur, attendu in (("10/minute", "10/minute"), ("none", None), ("0", None), ("", None)):
+            os.environ["LIMITE_ESSAI"] = valeur
+            self.assertEqual(_limite("LIMITE_ESSAI"), attendu)
+        os.environ["LIMITE_ESSAI"] = "dix par minute"
+        try:
+            with self.assertRaises(RuntimeError):
+                _limite("LIMITE_ESSAI")
+        finally:
+            del os.environ["LIMITE_ESSAI"]
+
     def test_none_aucune_limite(self):
         c = appli(None, "sans_limite")
         self.assertTrue(all(c.get("/r").status_code == 200 for _ in range(30)))

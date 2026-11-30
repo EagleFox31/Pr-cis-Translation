@@ -220,9 +220,21 @@ _fond_max = (os.getenv("RENDUS_FOND_ATTENTE_MAX") or "8").strip().lower()
 RENDUS_FOND_ATTENTE_MAX: int | None = (int(_fond_max) or None) if _fond_max.isdigit() else None
 # Limites de débit par compte (sinon par adresse IP), au format slowapi
 # (« 10/minute »). Vide ou « none » = aucune limite. Au-delà : 429 + Retry-After.
+# Une valeur mal écrite arrête le démarrage : sinon slowapi l'ignorait en
+# silence et la route restait sans limite.
 def _limite(nom: str) -> str | None:
     v = (os.getenv(nom) or "").strip()
-    return None if v.lower() in ("", "none", "0") else v
+    if v.lower() in ("", "none", "0"):
+        return None
+    try:
+        from limits import parse_many
+    except ImportError:  # slowapi absent : aucune limite ne s'applique de toute façon
+        return v
+    try:
+        parse_many(v)
+    except ValueError:
+        raise RuntimeError(f"{nom}={v!r} : format attendu « 10/minute » (ou none).") from None
+    return v
 LIMITE_ENVOI = _limite("LIMITE_ENVOI")              # /upload
 LIMITE_APERCU_PDF = _limite("LIMITE_APERCU_PDF")    # /preview/pdf et /analyse
 LIMITE_TRADUCTION = _limite("LIMITE_TRADUCTION")    # /translate (y compris l'envoi direct)

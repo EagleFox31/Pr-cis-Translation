@@ -299,8 +299,8 @@ async def upload_endpoint(
 
 
 async def _fichier_recu(file: "UploadFile | None", upload_id: str,
-                        user: "User", request: "Request | None" = None,
-                        db=None) -> tuple[str, bytes]:
+                        user: "User", request: "Request",
+                        db) -> tuple[str, bytes]:
     """(nom, contenu) du fichier : relu depuis le dépôt (`upload_id`) ou reçu
     avec la requête (ancien envoi direct, gardé en repli). 410 si le dépôt a
     expiré : le navigateur renvoie alors le fichier lui-même.
@@ -312,22 +312,25 @@ async def _fichier_recu(file: "UploadFile | None", upload_id: str,
     dépasse LECTURES_ATTENTE_MAX_S."""
     upload_id = upload_id if isinstance(upload_id, str) else ""
     scope = getattr(request, "scope", None)
-    if isinstance(scope, dict):
-        if upload_id:
-            connu = await run_in_threadpool(depots.taille, upload_id, user.id)
-            if connu is None:
-                raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
-            nom, octets = connu
-        else:
-            nom = getattr(file, "filename", "") or ""
-            octets = getattr(file, "size", 0) or 0
-        avant = db.commit if db is not None and hasattr(db, "commit") else None
-        try:
-            rendre = await memoire.lectures.prendre(memoire.besoin_lecture(nom, octets), avant)
-        except memoire.SaturationLecture as e:
-            raise HTTPException(status_code=503, detail="service_sature",
-                                headers={"Retry-After": str(e.attente)})
-        scope.setdefault("liberations", []).append(rendre)
+    # Sans portée de requête, la part prise ne serait jamais rendue : on refuse
+    # plutôt que de lire hors budget en silence.
+    if not isinstance(scope, dict):
+        raise RuntimeError("_fichier_recu : requête sans portée, budget de lecture impossible.")
+    if upload_id:
+        connu = await run_in_threadpool(depots.taille, upload_id, user.id)
+        if connu is None:
+            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+        nom, octets = connu
+    else:
+        nom = getattr(file, "filename", "") or ""
+        octets = getattr(file, "size", 0) or 0
+    avant = db.commit if db is not None and hasattr(db, "commit") else None
+    try:
+        rendre = await memoire.lectures.prendre(memoire.besoin_lecture(nom, octets), avant)
+    except memoire.SaturationLecture as e:
+        raise HTTPException(status_code=503, detail="service_sature",
+                            headers={"Retry-After": str(e.attente)})
+    scope.setdefault("liberations", []).append(rendre)
     if upload_id:
         trouve = await run_in_threadpool(depots.lire, upload_id, user.id)
         if trouve is None:

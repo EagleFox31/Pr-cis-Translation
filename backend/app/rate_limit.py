@@ -25,6 +25,10 @@ try:
     # Un compteur par route, pas par adresse : avec la clé par URL, chaque
     # document ou travail avait son propre compteur, et changer d'identifiant
     # suffisait à multiplier le quota.
+    # Compteurs en mémoire du processus : valables tant que le service tourne
+    # en un seul processus (cas actuel). Avec plusieurs workers, chacun aurait
+    # ses compteurs et la limite réelle serait multipliée d'autant ; il
+    # faudrait alors un stockage partagé (storage_uri Redis).
     limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 except ImportError:
     limiter = None
