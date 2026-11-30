@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
 import time
 from typing import Callable
 
@@ -180,7 +181,10 @@ def ecrire_atomiquement(chemin: str, donnees: bytes) -> None:
     temporaire et le renommage, il lirait un PDF tronqué et le signalerait comme
     corrompu.
     """
-    tmp = chemin + ".tmp"
+    # Temporaire propre à chaque écrivain : deux envois identiques visent le
+    # même dossier de job ; un nom commun ferait disparaître le temporaire de
+    # l'un sous le renommage de l'autre (FileNotFoundError, réponse 500).
+    tmp = f"{chemin}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
     try:
         with open(tmp, "wb") as f:
             f.write(donnees)
