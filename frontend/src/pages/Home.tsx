@@ -1195,7 +1195,7 @@ export default function Home() {
           pagesLibres={pagesLibresAffichees}
           pagesNonPayees={pagesNonPayees}
           onBuyLibres={docCourant && translatedFilename
-            ? () => { void acheterLibres(docCourant, translatedFilename); } : undefined}
+            ? () => acheterLibres(docCourant, translatedFilename) : undefined}
           onTranslateWithoutImages={() => {
             const cfg = lastConfigRef.current;
             if (cfg) handleStartTranslate({ ...cfg, images: false, coverOnly: false });

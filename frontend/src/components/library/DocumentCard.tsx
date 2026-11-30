@@ -148,23 +148,23 @@ export default function DocumentCard({
     entrees.push({ key: 'supprimer', label: t('library.delete'), icon: icone(Trash2), danger: true, apres: 'ligne', onSelect: () => onDelete(doc.id) });
   } else {
     if (arrete && onRetry) {
-      entrees.push({ key: 'reprendre', label: t('library.resume'), icon: icone(RotateCcw), onSelect: reprendre });
+      entrees.push({ key: 'reprendre', label: t('library.resume'), icon: icone(RotateCcw), disabled: busy, onSelect: reprendre });
     }
     // Pas d'« Aperçu » pendant la traduction.
     if (apercuPossible && !enCours) {
-      entrees.push({ key: 'apercu', label: t('library.preview'), icon: icone(Eye), apres: 'fenetre', onSelect: () => onPreview(doc) });
+      entrees.push({ key: 'apercu', label: t('library.preview'), icon: icone(Eye), apres: 'fenetre', disabled: busy, onSelect: () => onPreview(doc) });
     }
     if (termine && !verrouille) {
-      entrees.push({ key: 'telecharger', label: t('library.download'), icon: icone(Download), onSelect: () => onDownload(doc) });
+      entrees.push({ key: 'telecharger', label: t('library.download'), icon: icone(Download), disabled: busy, onSelect: () => onDownload(doc) });
     }
     if (onDownloadOriginal) {
-      entrees.push({ key: 'original', label: t('library.download_original'), icon: icone(FileDown), onSelect: () => onDownloadOriginal(doc) });
+      entrees.push({ key: 'original', label: t('library.download_original'), icon: icone(FileDown), disabled: busy, onSelect: () => onDownloadOriginal(doc) });
     }
     if (termine && onRetranslate) {
-      entrees.push({ key: 'retraduire', label: t('library.retranslate'), icon: icone(Languages), apres: 'fenetre', onSelect: () => onRetranslate(doc) });
+      entrees.push({ key: 'retraduire', label: t('library.retranslate'), icon: icone(Languages), apres: 'fenetre', disabled: busy, onSelect: () => onRetranslate(doc) });
     }
     if (livrable && !verrouille) {
-      entrees.push({ key: 'partiel', label: t('library.download_partial_menu'), icon: icone(Download), onSelect: () => onDownload(doc) });
+      entrees.push({ key: 'partiel', label: t('library.download_partial_menu'), icon: icone(Download), disabled: busy, onSelect: () => onDownload(doc) });
     }
     if (enCours && doc.jobId && onStop && arret === null) {
       entrees.push({ key: 'pause', label: t('library.pause'), icon: icone(Pause), onSelect: () => demanderArret('pause') });

@@ -47,6 +47,8 @@ export type RowMenuEntry =
     apres?: RowMenuApres;
     /** Demande une confirmation avant `onSelect`. */
     confirmation?: RowMenuConfirmation;
+    /** Action déjà en cours sur le document : l'entrée reste lisible mais grisée. */
+    disabled?: boolean;
   }
   | { key: string; separator: true };
 
@@ -88,7 +90,7 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
   }, []);
 
   const items = () => Array.from(
-    menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+    menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? []);
 
   // Focus sur la première entrée à l'ouverture et à chaque changement d'état ;
   // en revenant de la confirmation, sur l'entrée qui l'avait demandée.
@@ -237,6 +239,7 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
             <li key={entree.key} role="none">
               <button type="button" role="menuitem" data-cle={entree.key}
                 className={entree.danger ? 'danger' : undefined}
+                disabled={entree.disabled} aria-disabled={entree.disabled || undefined}
                 onClick={() => choisir(entree)}>
                 {entree.icon}
                 {entree.label}

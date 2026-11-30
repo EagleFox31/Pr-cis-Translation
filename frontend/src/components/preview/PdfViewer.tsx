@@ -123,7 +123,7 @@ interface PdfViewerProps {
   onUnlock?: () => void;
   /** Pages d'aperçu non payées du document, et leur règlement. */
   pagesLibres?: number;
-  onBuyLibres?: () => void;
+  onBuyLibres?: () => void | Promise<unknown>;
   /** Fichier disparu du serveur : `translation` = la traduction seule,
    *  `all` = l'original aussi. Remplace le message d'attente. */
   fileMissing?: 'translation' | 'all' | null;
@@ -171,6 +171,8 @@ export default function PdfViewer({
   // Voile : document entier non payé, OU page affichée libre (non payée).
   const isTrialMode = voileDocument || !!pagesVoilees?.includes(currentPage);
   const { t, i18n } = useTranslation();
+  // Lien « Acheter » : attente visible, clics suivants ignorés.
+  const [achatEnCours, setAchatEnCours] = useState(false);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
   // True quand le canevas traduit affiche RÉELLEMENT la page courante.
   const [translatedShown, setTranslatedShown] = useState(false);
@@ -852,13 +854,27 @@ export default function PdfViewer({
               </span>
               <a
                 href="#pricing"
+                aria-busy={achatEnCours || undefined}
+                aria-disabled={achatEnCours || undefined}
                 onClick={(e) => {
                   const acheter = pagesLibres > 0 && onBuyLibres ? onBuyLibres : onUnlock;
-                  if (acheter) { e.preventDefault(); acheter(); }
+                  if (!acheter) return;
+                  e.preventDefault();
+                  if (achatEnCours) return;
+                  // Le règlement interroge le serveur : le lien montre l'attente
+                  // et ignore les clics suivants jusqu'à la réponse.
+                  const issue: unknown = acheter();
+                  if (issue instanceof Promise) {
+                    setAchatEnCours(true);
+                    issue.finally(() => setAchatEnCours(false));
+                  }
                 }}
-                style={{ color: '#93c5fd', textDecoration: 'underline', flexShrink: 0 }}
+                style={{ color: '#93c5fd', textDecoration: 'underline', flexShrink: 0,
+                  display: 'inline-flex', alignItems: 'center', gap: 4,
+                  cursor: achatEnCours ? 'progress' : undefined }}
               >
-                {t('preview.trial_buy')}
+                {achatEnCours && <Loader2 size={12} className="ui-spin" aria-hidden="true" />}
+                {achatEnCours ? t('common.preparing') : t('preview.trial_buy')}
               </a>
             </motion.div>
           )}

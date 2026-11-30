@@ -99,8 +99,13 @@ export default function ViewerToolbar({
   // se voit de l'autre, un second clic est ignoré.
   const { action: actionTrad, lancer } = useActionDocument(actionDocId);
   const { action: actionOrig } = useActionDocument(actionOriginalId);
-  const tradOccupee = actionTrad !== null && actionTrad !== 'arret';
-  const origOccupe = actionOrig !== null && actionOrig !== 'arret';
+  // Traduction et original peuvent être le même document : la roue ne tourne
+  // que sur le bouton de l'action lancée ; l'autre est seulement grisé (son
+  // clic serait ignoré tant que l'action en cours n'est pas finie).
+  const tradBloquee = actionTrad !== null && actionTrad !== 'arret';
+  const origBloque = actionOrig !== null && actionOrig !== 'arret';
+  const tradOccupee = tradBloquee && actionTrad !== 'original';
+  const origOccupe = actionOrig === 'original';
   // Arrêt demandé : le serveur finit d'abord la page en cours, ce qui peut
   // prendre quelques secondes. On le dit, et on bloque un second clic.
   const [arret, setArret] = useState<StopMode | null>(null);
@@ -417,7 +422,7 @@ export default function ViewerToolbar({
         <button
           onClick={onDownloadOriginal}
           className="tb-btn ghost"
-          disabled={origOccupe}
+          disabled={origBloque}
           aria-busy={origOccupe || undefined}
           aria-label={t('viewer.download_original', 'Télécharger l’original')}
           title={origOccupe ? t('common.preparing') : t('viewer.download_original', 'Télécharger l’original')}
@@ -437,7 +442,7 @@ export default function ViewerToolbar({
       <button
         onClick={onDownload}
         className="tb-btn ghost"
-        disabled={!canDownload || tradOccupee}
+        disabled={!canDownload || tradBloquee}
         aria-busy={tradOccupee || undefined}
         aria-label={t('viewer.download', 'Télécharger la traduction')}
         title={
@@ -457,7 +462,7 @@ export default function ViewerToolbar({
           ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
           : <Download size={15} strokeWidth={2.2} />}
         <span className="docbar-texte" aria-hidden="true">
-          {tradOccupee ? t('common.preparing') : t('viewer.download_short')}
+          {tradOccupee ? t('common.preparing') : t('viewer.download', 'Télécharger la traduction')}
         </span>
         <span className="sr-only" aria-live="polite">{tradOccupee ? t('common.preparing_status') : ''}</span>
       </button>

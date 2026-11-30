@@ -29,6 +29,7 @@
   --gray-200: #e2e8f0;
   --gray-300: #cbd5e1;
   --gray-500: #64748b;
+  --gray-600: #475569; /* texte secondaire sur fond --gray-100 : 4,34:1 avec --gray-500, 6,9:1 ici */
   --gray-700: #334155;
   --gray-900: #0f172a;
   --font-display: 'Cormorant Garamond', Georgia, serif;
@@ -204,7 +205,7 @@ button { font-family: inherit; cursor: pointer; border: none; }
   border-radius: 18px;
   font-size: 11px;
   font-weight: 700;
-  color: var(--gray-500);
+  color: var(--gray-600);
   cursor: pointer;
   transition: all var(--transition);
 }
@@ -2459,8 +2460,9 @@ div.docimg-bar:hover{background:transparent}
 .stop-confirm .tb-btn.danger{color:var(--red-700,#b91c1c)}
 .stop-confirm .tb-btn.danger:hover{background:var(--red-50,#fef2f2)}
 .stop-confirm .tb-btn:focus-visible{outline:2px solid var(--blue,#2563eb);outline-offset:2px}
-/* Libellé des boutons Télécharger / Traduire à nouveau : visible dès 640 px. */
-@media (max-width: 639px) { .docbar-texte { display: none; } }
+/* Libellé des boutons Télécharger / Traduire à nouveau : toujours visible
+   (E16) ; en mobile, la barre passe sur deux lignes plutôt que de le cacher. */
+.docbar-texte { white-space: nowrap; }
 .docbar{height:44px;background:var(--color-background-primary);border-bottom:0.5px solid var(--color-border-tertiary);display:flex;align-items:center;padding:0 14px;gap:8px;flex-shrink:0}
 .toggle{display:flex;background:var(--color-background-secondary);border-radius:var(--border-radius-md);padding:3px;height:32px;gap:2px}
 .tgl-btn{border:none;border-radius:6px;padding:0 12px;height:26px;font-size:12px;font-family:var(--font-sans);cursor:pointer;background:transparent;color:var(--color-text-secondary);transition:all 0.12s}
@@ -2837,6 +2839,8 @@ html.preview-active .scroll {
   transition: background .15s ease, color .15s ease, border-color .15s ease;
 }
 .ui-iconbtn:focus-visible { outline: 2px solid var(--blue-bright); outline-offset: 2px; }
+.lang-picker-btn { outline: none; }
+.lang-picker-btn:focus-visible { outline: 2px solid var(--blue-bright); outline-offset: 2px; }
 .ui-iconbtn:disabled { cursor: not-allowed; opacity: .5; }
 .ui-iconbtn--sm { width: 28px; height: 28px; }
 .ui-iconbtn--md { width: 34px; height: 34px; }
@@ -2990,14 +2994,17 @@ html.preview-active .scroll {
 .panneau .acts { display: flex; align-items: center; gap: 2px; padding-right: 6px; flex: none; }
 .panneau .acts .iconbtn { width: 36px; height: 36px; }
 .panneau .acts .hov { opacity: 0; }
-.panneau .doc:hover .acts .hov, .panneau .doc:focus-within .acts .hov { opacity: 1; }
+.panneau .doc:hover .acts .hov, .panneau .doc:focus-within .acts .hov,
+.panneau .acts .hov[aria-busy="true"] { opacity: 1; }
 .panneau .acts .pill { position: relative; height: 30px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--gray-200); background: var(--white); color: var(--gray-700); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .panneau .acts .pill::after { content: ""; position: absolute; inset: -7px 0; }
 .panneau .acts .pill:hover { border-color: var(--gray-300); color: var(--gray-900); }
 .panneau .menu { position: absolute; right: 8px; top: calc(100% - 6px); z-index: 10; min-width: 200px; padding: 6px; margin: 0; list-style: none; background: var(--white); border: 1px solid var(--gray-200); border-radius: var(--radius); box-shadow: var(--shadow-menu); }
 .panneau .menu button { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 0 10px; border: 0; background: none; border-radius: 8px; font-size: 13px; color: var(--gray-700); cursor: pointer; text-align: left; }
 .panneau .menu button .ic { color: var(--gray-500); }
-.panneau .menu button:hover, .panneau .menu button:focus-visible { background: var(--gray-100); color: var(--gray-900); outline: none; }
+.panneau .menu button:disabled { color: var(--gray-400); cursor: not-allowed; }
+.panneau .menu button:disabled .ic { color: var(--gray-300); }
+.panneau .menu button:not(:disabled):hover, .panneau .menu button:focus-visible { background: var(--gray-100); color: var(--gray-900); outline: none; }
 .panneau .menu .menu-question { max-width: 260px; padding: 8px 10px 6px; font-size: 13px; line-height: 1.4; color: var(--gray-700); }
 .panneau .menu hr { border: 0; border-top: 1px solid var(--gray-200); margin: 6px 4px; }
 .panneau .menu .danger, .panneau .menu .danger .ic { color: var(--red-700); }
@@ -3008,18 +3015,19 @@ html.preview-active .scroll {
 @media (hover: hover) and (min-width: 521px) {
   .panneau .doc:not(.doc--quick) .open { padding-right: 14px; }
   .panneau .doc:not(.doc--quick) .acts { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); padding: 0 2px 0 6px; border-radius: var(--radius-sm); background: var(--gray-50); box-shadow: -18px 0 14px -6px var(--gray-50); opacity: 0; pointer-events: none; }
-  .panneau .doc:not(.doc--quick):hover .acts, .panneau .doc:not(.doc--quick):focus-within .acts, .panneau .doc:has(.menu) .acts { opacity: 1; pointer-events: auto; }
+  .panneau .doc:not(.doc--quick):hover .acts, .panneau .doc:not(.doc--quick):focus-within .acts, .panneau .doc:has(.menu) .acts,
+  .panneau .doc:has([aria-busy="true"]) .acts { opacity: 1; pointer-events: auto; }
   .panneau .doc:has(.menu) .acts .hov { opacity: 1; }
   .panneau .doc:not(.doc--quick):hover .when, .panneau .doc:not(.doc--quick):focus-within .when { visibility: hidden; }
 }
 .panneau .doc:has(.menu) { z-index: 20; }
-.panneau .doc--quick .acts .pill { height: 22px; padding: 0 2px; border: 0; border-radius: 6px; background: none; color: var(--blue); font-size: 12.5px; font-weight: 600; gap: 4px; }
-.panneau .doc--quick .acts .pill::after { inset: -11px -2px; }
+.panneau .doc--quick .acts .pill { height: 24px; padding: 0 2px; border: 0; border-radius: 6px; background: none; color: var(--blue); font-size: 12.5px; font-weight: 600; gap: 4px; }
+.panneau .doc--quick .acts .pill::after { inset: -10px -2px; }
 .panneau .doc--quick .acts .pill:hover { color: var(--blue-bright); text-decoration: underline; text-underline-offset: 3px; }
 .panneau .doc--quick .acts .pill:focus-visible { outline: 2px solid var(--blue-bright); outline-offset: 2px; }
 @media (hover: hover) and (min-width: 521px) {
   .panneau .doc--quick .open { padding-right: 150px; }
-  .panneau .doc--quick .acts { position: absolute; right: 4px; top: 10px; height: 20px; padding-right: 10px; }
+  .panneau .doc--quick .acts { position: absolute; right: 4px; top: 8px; height: 24px; padding-right: 10px; }
   .panneau .doc--quick .acts .more { width: 0; padding: 0; margin-left: -2px; overflow: hidden; }
   .panneau .doc--quick:hover .acts, .panneau .doc--quick:focus-within .acts, .panneau .doc--quick:has(.menu) .acts { padding-right: 0; }
   .panneau .doc--quick:hover .acts .more, .panneau .doc--quick:focus-within .acts .more, .panneau .doc--quick:has(.menu) .acts .more { width: 36px; margin-left: 6px; opacity: 1; }
@@ -3034,6 +3042,7 @@ html.preview-active .scroll {
 @media (hover: none), (max-width: 520px) {
   .panneau .acts .hov { opacity: 1; }
   .panneau .acts .hov.dl { display: none; }
+  .panneau .acts .hov.dl[aria-busy="true"] { display: inline-flex; }
 }
 @media (max-width: 520px) {
   .panneau .p-head { padding: 10px 6px 10px 16px; }

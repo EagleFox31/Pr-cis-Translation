@@ -131,7 +131,9 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
    * peut (il a pu grossir depuis la traduction) : on ne fait payer que le reste.
    * Après paiement, le solde règle les pages achetées.
    */
-  const acheterLibres = useCallback(async (id: string, filename: string) => {
+  // Réservé comme un téléchargement : les clics répétés sont ignorés et la
+  // carte du document montre la même attente.
+  const acheterLibres = useCallback((id: string, filename: string) => lancerAction(id, 'telechargement', async () => {
     let r: Reglement | null = null;
     try { r = await regler(id); } catch { r = null; }
     if (!r) { showToast('error', t('libre_download.error')); return; }
@@ -141,7 +143,7 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
     if (r.pages_libres > 0) {
       setAchat({ id, filename, pages: r.pages_libres, telecharger: false });
     }
-  }, [regler, t]);
+  }), [regler, t]);
 
   /** Point d'entrée des boutons : le document est réservé le temps du téléchargement. */
   const telechargerTraduction = useCallback(

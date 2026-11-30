@@ -63,7 +63,7 @@ interface StorySectionProps {
   /** Ouvre le paiement à la page pour `n` pages. */
   onBuyPages?: (pages: number) => void;
   /** Achat des pages libres d'un document déjà traduit (ligne sous l'aperçu). */
-  onBuyLibres?: (pages: number) => void;
+  onBuyLibres?: (pages: number) => void | Promise<unknown>;
   /** Pages déjà couvertes par le solde, si on peut ne traduire qu'elles. */
   pagesCovered?: number | null;
   /** Motif du refus à afficher au-dessus de l'achat (pages offertes refusées

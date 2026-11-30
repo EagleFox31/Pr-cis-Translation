@@ -57,7 +57,7 @@ interface DocumentPreviewProps {
   onUnlock?: () => void;
   /** Pages d'aperçu non payées du document, et leur règlement. */
   pagesLibres?: number;
-  onBuyLibres?: () => void;
+  onBuyLibres?: () => void | Promise<unknown>;
   /** Pages illisibles du scan : carte de décision sur la page traduite. */
   scanPages?: PagesIllisiblesVue;
 }
