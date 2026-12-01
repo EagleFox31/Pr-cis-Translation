@@ -385,6 +385,64 @@ def test_reglage_du_plafond(dossier):
         assert obtenu == attendu, (valeur, obtenu)
 
 
+SECRETS_DOC = [b"SECRET-signet", b"SECRET-champ", b"SECRET-titre", b"SECRET-xmp"]
+
+
+def _pdf_habille() -> bytes:
+    """Deux pages ; signets, champ rempli en page 1, métadonnées Info et XMP.
+    C'est ce que produit LibreOffice depuis un DOCX traduit : les titres
+    traduits deviennent des signets."""
+    doc = fitz.open(stream=_pdf(TEXTES[:2]), filetype="pdf")
+    w = fitz.Widget()
+    w.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+    w.field_name = "champ"
+    w.field_value = "SECRET-champ"
+    w.rect = fitz.Rect(72, 450, 300, 480)
+    doc[0].add_widget(w)
+    doc.set_toc([[1, "SECRET-signet", 1], [1, "autre", 2]])
+    doc.set_metadata({"title": "SECRET-titre", "subject": "SECRET-titre"})
+    doc.set_xml_metadata("<x:xmpmeta xmlns:x='adobe:ns:meta/'>SECRET-xmp</x:xmpmeta>")
+    try:
+        return doc.tobytes(garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+
+def test_habillage_purge(dossier):
+    for pages in ([1], None):
+        sortie = _rast(_pdf_habille(), pages)
+        with fitz.open(stream=sortie, filetype="pdf") as d:
+            brut = d.tobytes(expand=255)
+            assert not d.get_toc(), d.get_toc()
+            assert not d.get_xml_metadata().strip()
+            assert not any(v for k, v in d.metadata.items()
+                           if k not in ("format", "encryption")), d.metadata
+            assert not d.is_form_pdf
+        fuites = [s for s in SECRETS_DOC if s in brut]
+        assert not fuites, (pages, fuites)
+    # Page non visée : copie conforme, son texte reste.
+    assert _textes(_rast(_pdf_habille(), [1]))[1] == TEXTES[1]
+
+
+def test_aucune_page_visee_rien_touche(dossier):
+    pdf = _pdf_habille()
+    sortie = _rast(pdf, [])
+    with fitz.open(stream=sortie, filetype="pdf") as d:
+        assert d.get_toc()[0][1] == "SECRET-signet"
+
+
+def test_verrou_habillage(dossier):
+    vrai = tp._purger
+    tp._purger = lambda doc: None
+    try:
+        _rast(_pdf_habille(), [1])
+    except RuntimeError:
+        return
+    finally:
+        tp._purger = vrai
+    raise AssertionError("signets ou métadonnées livrés")
+
+
 def run() -> bool:
     ok = True
     vrai_dossier, vrai_actif = tp.DOSSIER, tp.ACTIF
@@ -410,7 +468,10 @@ def run() -> bool:
                    ("sans compte : aucun cache", test_sans_portee_aucun_cache),
                    ("appels de l'application : portee= partout", test_appels_avec_portee),
                    ("purge au plus toutes les 10 min", test_purge_cadencee),
-                   ("FILIGRANE_CACHE_MAX_MO : none, 0, vide, 12, invalide", test_reglage_du_plafond)]:
+                   ("FILIGRANE_CACHE_MAX_MO : none, 0, vide, 12, invalide", test_reglage_du_plafond),
+                   ("signets, champs, métadonnées purgés", test_habillage_purge),
+                   ("aucune page visée : rien touché", test_aucune_page_visee_rien_touche),
+                   ("verrou final : jamais d'habillage livré", test_verrou_habillage)]:
         dossier = tempfile.mkdtemp(prefix="cache_filigrane_test_")
         tp.DOSSIER, tp.ACTIF = dossier, True
         try:

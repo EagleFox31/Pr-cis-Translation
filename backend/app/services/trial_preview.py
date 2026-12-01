@@ -167,17 +167,39 @@ def rasterize_for_trial(pdf_bytes: bytes, pages=None,
             with fitz.open(stream=fragment, filetype="pdf") as frag:
                 src.delete_page(i)
                 src.insert_pdf(frag, start_at=i)
+        if visees:
+            _purger(src)
         # Dernier verrou, cache ou pas : une page visée qui garderait une
-        # police ou du texte ne part pas.
+        # police ou du texte ne part pas, ni un habillage du document.
         for i in visees:
             if src[i].get_fonts() or src[i].get_text().strip():
                 raise RuntimeError(f"Aperçu d'essai : texte resté en page {i + 1}")
+        if visees and _habille(src):
+            raise RuntimeError("Aperçu d'essai : signets, champs ou métadonnées restés")
         sortie = src.tobytes(garbage=3, deflate=True)
     finally:
         src.close()
     if ecrit:
         _borner_parfois()
     return sortie
+
+
+def _purger(doc: fitz.Document) -> None:
+    """Retire ce qui vit hors des pages : signets, métadonnées Info et XMP,
+    formulaire. Un PDF venu d'un DOCX traduit porte les titres TRADUITS en
+    signets ; les valeurs de champs et le titre peuvent l'être aussi. Les
+    pages non visées gardent leurs annotations, mais le formulaire du
+    document disparaît : les valeurs de la page remplacée ne sont plus
+    référencées et partent à l'écriture (garbage=3)."""
+    doc.set_toc([])
+    doc.set_metadata({})
+    doc.del_xml_metadata()
+    doc.xref_set_key(doc.pdf_catalog(), "AcroForm", "null")
+
+
+def _habille(doc: fitz.Document) -> bool:
+    infos = any(v for k, v in doc.metadata.items() if k not in ("format", "encryption"))
+    return bool(doc.get_toc() or infos or doc.get_xml_metadata().strip() or doc.is_form_pdf)
 
 
 def _fabriquer(pix: fitz.Pixmap, rect: fitz.Rect) -> bytes:
