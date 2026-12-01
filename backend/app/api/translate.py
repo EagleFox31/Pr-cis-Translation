@@ -1319,7 +1319,8 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     if filigrane:
         # Place prise avant le thread : l'attente n'en occupe aucun.
         async with memoire.rasterisation.place_async():
-            data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+            data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                          portee=str(current_user.id))
 
     headers = {"Cache-Control": "no-store"}
     if pages_pretes is not None:

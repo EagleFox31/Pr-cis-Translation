@@ -35,17 +35,48 @@ qui l'aurait tué.
 from __future__ import annotations
 
 import functools
+import hashlib
 import html
 import io
 import math
 import logging
+import os
+import threading
+import time
 
 import fitz
+import PIL
 from PIL import Image, ImageChops
 
-from app.config import BACKEND_DIR, BRAND_NAME, PUBLIC_SITE
+from app.config import (BACKEND_DIR, BRAND_NAME, FILIGRANE_CACHE_DIR,
+                        FILIGRANE_CACHE_MAX_BYTES, PUBLIC_SITE)
+from app.services.cache_images import _ecrire_atomique
 
 logger = logging.getLogger(__name__)
+
+# CACHE DES PAGES FILIGRANÉES (étude lot 4, G5). Le client recharge l'aperçu
+# après chaque page traduite : sans cache, les 75 pages d'un deck étaient
+# refondues à chaque fois (21 s par appel, mesuré), pour une seule page neuve.
+# Une entrée = un PDF d'UNE page qui ne contient que l'image filigranée : le
+# cache ne garde jamais de texte.
+# La clé = l'empreinte des PIXELS rendus (`cle_pixels`), pas du PDF : exacte par
+# construction (calques, groupes de transparence, ressources partagées entre
+# pages), et le rendu, qu'il faut faire de toute façon, sert à la fabrication.
+# Elle comprend le COMPTE : sans lui, une réponse rapide apprendrait à un compte
+# qu'un autre a prévisualisé le même document.
+DOSSIER = FILIGRANE_CACHE_DIR
+# Les suites de tests le coupent (tests/racine.py) ; test_cache_filigrane
+# l'active dans un dossier temporaire.
+ACTIF = os.getenv("PRECIS_CACHE_FILIGRANE", "1") != "0"
+# À changer quand `_fondre`, `_fabriquer` ou `_calque` changent de rendu :
+# les anciennes entrées ne sont plus lues. Les constantes du décor, elles,
+# entrent d'office dans la clé (`_signature`).
+VERSION = "2"
+PURGE_TOUS_S = 600
+_derniere_purge = 0.0
+_purge = threading.Lock()
+# Disque presque plein : un avertissement par période, pas un par page.
+_dernier_refus = 0.0
 
 # Résolution de l'aperçu d'essai. Assez pour juger la mise en page et lire au
 # projecteur ; pas de quoi produire une réimpression propre. Ce n'est pas un
@@ -92,7 +123,7 @@ def _clamp(bas: float, val: float, haut: float) -> float:
 
 
 def rasterize_for_trial(pdf_bytes: bytes, pages=None,
-                        dpi: int = TRIAL_DPI) -> bytes:
+                        dpi: int = TRIAL_DPI, portee: str | None = None) -> bytes:
     """Rend en IMAGES filigranées les pages TRADUITES de `pdf_bytes`.
 
     `pages` : numéros 1-basés des pages effectivement traduites. None = toutes.
@@ -109,29 +140,181 @@ def rasterize_for_trial(pdf_bytes: bytes, pages=None,
 
     En cas d'échec, on RELÈVE : renvoyer le PDF clair « pour ne pas casser
     l'aperçu » transformerait un bug en fuite silencieuse. L'appelant décide.
+
+    Chaque page filigranée est gardée sur disque (voir `DOSSIER`), cloisonnée
+    par `portee` (le compte) : un appel suivant du même compte la reprend
+    telle quelle au lieu de la refondre. Sans `portee`, aucun cache : un appel
+    qui l'oublie perd du temps, il ne partage jamais une page entre comptes.
     """
     src = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
         cibles = None if pages is None else {int(p) for p in pages}
-        for i in range(len(src)):
-            if cibles is not None and (i + 1) not in cibles:
-                continue                      # copie de l'original : rien à cacher
-            page = src[i]
-            rect = page.rect
-            pix = page.get_pixmap(dpi=dpi, alpha=False)
-            # CUISSON DU FILIGRANE, en ARRIÈRE-PLAN : fusionné dans les pixels
-            # du contenu (voir `_fondre`), il n'est jamais une couche détachable.
-            png = _fondre(pix, rect)
-            # On VIDE la page (texte, polices, vecteurs disparaissent) avant d'y
-            # reposer son image : sans ce nettoyage, la couche texte survivrait
-            # SOUS l'image — invisible à l'œil, intacte au copier-coller.
-            page.clean_contents()
-            src.delete_page(i)
-            page = src.new_page(pno=i, width=rect.width, height=rect.height)
-            page.insert_image(page.rect, stream=png)
-        return src.tobytes(garbage=3, deflate=True)
+        visees = [i for i in range(len(src)) if cibles is None or (i + 1) in cibles]
+        ecrit = False
+        for i in visees:
+            rect = src[i].rect
+            pix = src[i].get_pixmap(dpi=dpi, alpha=False)
+            cle = cle_pixels(pix, rect, dpi, portee) if ACTIF and portee else None
+            fragment = _lire(cle, rect) if cle else None
+            if fragment is None:
+                fragment = _fabriquer(pix, rect)
+                if cle:
+                    ecrit |= _garder(cle, fragment)
+            del pix
+            # La page d'origine part ENTIÈRE (texte, polices, vecteurs ; ce qui
+            # n'est plus référencé disparaît à l'écriture, garbage=3) : seule
+            # son image filigranée prend sa place.
+            with fitz.open(stream=fragment, filetype="pdf") as frag:
+                src.delete_page(i)
+                src.insert_pdf(frag, start_at=i)
+        # Dernier verrou, cache ou pas : une page visée qui garderait une
+        # police ou du texte ne part pas.
+        for i in visees:
+            if src[i].get_fonts() or src[i].get_text().strip():
+                raise RuntimeError(f"Aperçu d'essai : texte resté en page {i + 1}")
+        sortie = src.tobytes(garbage=3, deflate=True)
     finally:
         src.close()
+    if ecrit:
+        _borner_parfois()
+    return sortie
+
+
+def _fabriquer(pix: fitz.Pixmap, rect: fitz.Rect) -> bytes:
+    """Le rendu `pix` en image filigranée, seul dans un PDF d'une page `rect`.
+
+    Les dimensions sont celles de la page affichée (rotation comprise) : le
+    viewer, la pagination et le zoom du client n'ont rien à savoir de tout ceci.
+    """
+    # CUISSON DU FILIGRANE, en ARRIÈRE-PLAN : fusionné dans les pixels du
+    # contenu (voir `_fondre`), il n'est jamais une couche détachable.
+    png = _fondre(pix, rect)
+    doc = fitz.open()
+    try:
+        neuve = doc.new_page(width=rect.width, height=rect.height)
+        neuve.insert_image(neuve.rect, stream=png)
+        return doc.tobytes(garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+
+@functools.lru_cache(maxsize=1)
+def _signature() -> str:
+    """Tout ce qui, hors de la page, change son image filigranée."""
+    try:
+        with open(_MARK_FONT, "rb") as f:
+            police = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        police = "absente"
+    elements = (VERSION, TRIAL_DPI, _BANDES, _MARK_ENSEIGNE, police, _MARK_ANGLE,
+                _MARK_ECHELLE, _MARK_INTERLIGNE, _MARK_COLOR, _MARK_OPACITY,
+                fitz.VersionBind, PIL.__version__)
+    return hashlib.sha256(repr(elements).encode("utf-8")).hexdigest()
+
+
+def cle_pixels(pix: fitz.Pixmap, rect: fitz.Rect, dpi: int, portee: str) -> str:
+    """Empreinte d'une page rendue : ses pixels, son format exact, la
+    résolution, le décor et le compte. Même clé ⇒ même image filigranée, pour
+    le même compte (l'inverse n'est pas promis : on refait parfois pour rien)."""
+    h = hashlib.sha256()
+    h.update(repr((pix.width, pix.height, pix.n, tuple(rect), int(dpi),
+                   portee, _signature())).encode("utf-8"))
+    h.update(pix.samples_mv)
+    return h.hexdigest()
+
+
+def cle_page(page: fitz.Page, dpi: int = TRIAL_DPI, portee: str | None = None) -> str:
+    """`cle_pixels` d'une page, rendue ici (outil des tests)."""
+    return cle_pixels(page.get_pixmap(dpi=dpi, alpha=False), page.rect, dpi, portee)
+
+
+def _chemin(cle: str) -> str:
+    return os.path.join(DOSSIER, cle + ".pdf")
+
+
+def _lire(cle: str, rect: fitz.Rect) -> bytes | None:
+    """L'entrée `cle` si elle est saine, sinon None (et elle est effacée).
+
+    Saine = un PDF d'une page, aux dimensions attendues, SANS police ni texte.
+    Une entrée qui contiendrait du texte n'est jamais servie : on refait la
+    page plutôt que de risquer une fuite.
+    """
+    chemin = _chemin(cle)
+    try:
+        with open(chemin, "rb") as f:
+            contenu = f.read()
+    except OSError:
+        return None
+    try:
+        with fitz.open(stream=contenu, filetype="pdf") as d:
+            p = d[0] if len(d) == 1 else None
+            if (p is not None and abs(p.rect.width - rect.width) < 0.5
+                    and abs(p.rect.height - rect.height) < 0.5
+                    and not p.get_fonts() and not p.get_text().strip()):
+                try:
+                    os.utime(chemin)          # servie : reste en tête du cache
+                except OSError:
+                    pass
+                return contenu
+    except Exception:  # noqa: BLE001  -- illisible = absente
+        pass
+    logger.warning("Cache du filigrane : entrée abîmée %s, refaite.", cle[:12])
+    try:
+        os.remove(chemin)
+    except OSError:
+        pass
+    return None
+
+
+def _garder(cle: str, fragment: bytes) -> bool:
+    """Écrit l'entrée ; un échec ne fait jamais échouer l'aperçu.
+
+    Rien n'est écrit sous la réserve de disque (`DISQUE_LIBRE_MIN_MO`) : le
+    cache ne doit pas faire refuser les nouveaux envois."""
+    global _dernier_refus
+    from app.services.stockage import disque_insuffisant
+    if (libre := disque_insuffisant(magasin=os.path.dirname(DOSSIER) or ".")) is not None:
+        if time.time() - _dernier_refus >= PURGE_TOUS_S:
+            _dernier_refus = time.time()
+            logger.warning("Cache du filigrane : %s Mo libres, rien n'est gardé.", libre)
+        return False
+    try:
+        os.makedirs(DOSSIER, exist_ok=True)
+        _ecrire_atomique(_chemin(cle), fragment)
+        return True
+    except OSError as e:
+        logger.warning("Cache du filigrane : écriture impossible (%s).", e)
+        return False
+
+
+def borner(max_octets: int | None = None, dossier: str | None = None) -> int:
+    """Efface les pages les moins récemment servies au-delà du plafond.
+
+    Renvoie le nombre d'entrées effacées. Plafond None = aucune limite.
+    """
+    from app.services.stockage import limiter_apercus
+    plafond = FILIGRANE_CACHE_MAX_BYTES if max_octets is None else max_octets
+    if plafond is None:
+        return 0
+    return limiter_apercus(plafond, dossier or DOSSIER)
+
+
+def _borner_parfois() -> None:
+    """La borne, au plus une fois par `PURGE_TOUS_S` et par un seul fil.
+
+    Entre deux passages, le cache peut dépasser son plafond de ce qu'on y
+    écrit en 10 minutes ; la purge le ramène dessous."""
+    global _derniere_purge
+    if time.time() - _derniere_purge < PURGE_TOUS_S or not _purge.acquire(blocking=False):
+        return
+    try:
+        _derniere_purge = time.time()
+        if n := borner():
+            logger.info("Cache du filigrane : %s page(s) effacée(s) (plafond).", n)
+    except OSError as e:
+        logger.warning("Cache du filigrane : purge impossible (%s).", e)
+    finally:
+        _purge.release()
 
 
 def _fondre(pix: fitz.Pixmap, rect: fitz.Rect) -> bytes:

@@ -201,11 +201,12 @@ def _elaguer_dossiers_vides(racine: str) -> None:
 
 def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
                     dossier: str = PREVIEW_CACHE_DIR) -> int:
-    """Borne `_previews` : efface les conversions les moins récemment servies.
+    """Borne un dossier de cache : efface les fichiers les moins récemment servis.
 
-    Ce cache d'aperçus Office n'avait aucune purge. Une conversion effacée se
-    refait (LibreOffice) à la prochaine demande : on perd du temps, jamais de
-    donnée. Renvoie le nombre de fichiers effacés.
+    Sert aux aperçus Office (`_previews`, conversions LibreOffice) et aux pages
+    filigranées (`_filigranes`). Un fichier effacé se refait à la prochaine
+    demande : on perd du temps, jamais de donnée. Renvoie le nombre de fichiers
+    effacés.
     """
     try:
         noms = os.listdir(dossier)
@@ -240,6 +241,14 @@ async def balayer_au_demarrage() -> None:
     AUCUNE racine : ne pas savoir qui tient à un fichier n'autorise pas à
     l'effacer."""
     import asyncio
+    # Le cache du filigrane ne tient à aucune ligne de la base : sa borne passe
+    # AVANT les arrêts ci-dessous (base injoignable, magasin d'une autre base).
+    try:
+        from app.services.trial_preview import borner
+        if n := await asyncio.to_thread(borner):
+            logger.info(f"Cache du filigrane : {n} page(s) effacée(s) (plafond).")
+    except Exception as e:
+        logger.warning(f"Borne du cache du filigrane impossible : {e}")
     try:
         from sqlalchemy import select
         from app.config import DATABASE_URL

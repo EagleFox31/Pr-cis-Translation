@@ -140,6 +140,17 @@ PREVIEW_CACHE_DIR = os.path.join(TRANSLATIONS_DIR, "_previews")
 # sont effacées (elles se refont à la demande). Sans borne, il ne faisait que
 # grossir.
 PREVIEW_CACHE_MAX_BYTES = int(os.getenv("PREVIEW_CACHE_MAX_MB", "500")) * 1024 * 1024
+# Pages filigranées des aperçus d'essai, gardées toutes prêtes (étude lot 4, G5).
+# Au-delà du plafond, les moins récemment servies sont effacées (elles se
+# refont à la demande). « none » ou 0 = pas de plafond.
+FILIGRANE_CACHE_DIR = os.path.join(TRANSLATIONS_DIR, "_filigranes")
+# Mo ; `none` ou 0 = aucune limite. Une valeur mal écrite arrête le démarrage :
+# l'ignorer laisserait le cache grossir sans borne, sans que personne le sache.
+_filig_max = (os.getenv("FILIGRANE_CACHE_MAX_MO") or "300").strip().lower()
+if _filig_max != "none" and not _filig_max.isdigit():
+    raise RuntimeError(f"FILIGRANE_CACHE_MAX_MO={_filig_max!r} : un nombre de Mo (ou none).")
+FILIGRANE_CACHE_MAX_BYTES: int | None = (None if _filig_max == "none"
+                                         else (int(_filig_max) * 1024 * 1024) or None)
 # Une traduction que plus aucun Document ne cite est effacée au démarrage passé
 # ce délai : le temps qu'une relance après échec reprenne les pages déjà
 # traduites (et payées en appels IA) au lieu de tout refaire.

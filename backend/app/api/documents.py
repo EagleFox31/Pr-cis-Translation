@@ -796,7 +796,8 @@ async def preview_document(
             # Même règle que /translate/partial : un plan d'essai ne reçoit
             # que des pixels, et seules les pages traduites sont à protéger.
             async with memoire.rasterisation.place_async():
-                data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+                data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                                  portee=str(user.id))
         entetes = _entetes_pages(job, doc.id) if rendu == "partial" else {}
         return Response(content=data, media_type="application/pdf",
                         headers={"Cache-Control": "no-store",
@@ -864,7 +865,8 @@ async def preview_document(
             data = await run_in_threadpool(_build_complet)
         if not clear:
             async with memoire.rasterisation.place_async():
-                data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+                data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                                  portee=str(user.id))
         return Response(content=data, media_type="application/pdf",
                         headers={"Cache-Control": "no-store",
                                  "X-Render": "full"})
@@ -891,7 +893,8 @@ async def preview_document(
         vise = None if cibles is None else cibles & fenetre
         if vise is None or vise:
             async with memoire.rasterisation.place_async():
-                data = await run_in_threadpool(rasterize_for_trial, data, vise)
+                data = await run_in_threadpool(rasterize_for_trial, data, vise,
+                                              portee=str(user.id))
     return Response(content=data, media_type="application/pdf",
                     headers={"Cache-Control": "no-store",
                              "X-Render": "page"})
