@@ -131,7 +131,7 @@ async def run():
                 "le cache empoisonné devrait être considéré valide (préparation du test)"
 
             # 2. Téléchargement : DOIT rendre le PPTX natif (PK…), jamais le PDF.
-            res = await download_document(ctx["doc_id"], user=user, db=db)
+            res = await racine.lu(await download_document(ctx["doc_id"], user=user, db=db))
             head = bytes(res.body[:4])
             ok("DOWNLOAD  PPTX : rend un ZIP natif (PK), pas le PDF du cache",
                head[:2] == b"PK", f"head={head!r}")
@@ -140,7 +140,7 @@ async def run():
                f"head={bytes(res.body[:5])!r}")
 
             # 3. Aperçu : DOIT rester un PDF (c'est son rôle), cache réutilisé.
-            res = await preview_document(ctx["doc_id"], user=user, db=db)
+            res = await racine.lu(await preview_document(ctx["doc_id"], user=user, db=db))
             ok("PREVIEW  PPTX : rend bien un PDF",
                bytes(res.body[:5]).startswith(b"%PDF"),
                f"head={bytes(res.body[:5])!r}")

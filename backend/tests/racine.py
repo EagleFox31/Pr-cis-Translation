@@ -52,3 +52,12 @@ def compte_ancien():
     """Date de création assez ancienne pour ne pas déclencher le garde « compte neuf »."""
     from datetime import datetime, timedelta, timezone
     return datetime.now(timezone.utc) - timedelta(days=3)
+
+
+async def lu(rep):
+    """Rend la réponse avec son corps lu, qu'elle soit entière ou en flux
+    (lot 4, M2 : un fichier posé sur le disque part en flux, sans `.body`)."""
+    if not hasattr(rep, "body") and hasattr(rep, "body_iterator"):
+        rep.body = b"".join([c if isinstance(c, bytes) else c.encode()
+                             async for c in rep.body_iterator])
+    return rep

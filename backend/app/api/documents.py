@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
 from app.rate_limit import limite
-from app.services import avis_document, beta, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, usage
+from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, usage
 from app.services.beta_meter import BetaCost
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
@@ -503,9 +503,12 @@ async def download_document(
     if not trad:
         if not doc.original_path or not os.path.isfile(doc.original_path):
             raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
-        data = await run_in_threadpool(_lire, doc.original_path)
-        return Response(content=data, media_type="application/octet-stream",
-                        headers={"Content-Disposition": _piece_jointe(doc.original_name)})
+        try:
+            return await envoi.envoyer_fichier(
+                doc.original_path, "application/octet-stream",
+                {"Content-Disposition": _piece_jointe(doc.original_name)})
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
 
     # `translated_path` désigne la TRADUCTION stockée (JSON), pas un rendu.
     #
@@ -560,6 +563,17 @@ async def download_document(
     data = None
     if ext == "pdf" and livrables is None:
         cache = render_cache.cache_valid(trad)
+        # Rien à retirer : le rendu en cache EST le fichier livré, envoyé en
+        # flux sans passer par la mémoire (M2).
+        if cache and not retirer and not await run_in_threadpool(
+                ocr_pages.pages_retirees, trad):
+            base = os.path.splitext(doc.original_name)[0]
+            try:
+                return await envoi.envoyer_fichier(
+                    cache, "application/pdf",
+                    {"Content-Disposition": _piece_jointe(f"{base}_TRADUIT.pdf")})
+            except OSError:
+                pass        # cache effacé entre-temps : chemin normal
         if cache:
             try:
                 data = await run_in_threadpool(_lire, cache)
@@ -667,10 +681,16 @@ async def original_document(
     _exiger_acces(user, doc)
     if not doc.original_path or not os.path.isfile(doc.original_path):
         raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
-    # Response explicite plutôt que FileResponse : évite les Range/206 qui
-    # peuvent faire échouer le fetch côté frontend (ERR_FAILED 206).
-    data = await run_in_threadpool(_lire, doc.original_path)
     ext = os.path.splitext(doc.original_name)[1].lstrip(".").lower()
+    if not (as_ == "pdf" and ext != "pdf"):
+        # Servi tel quel : en flux, jamais de 206 (voir `envoi`).
+        try:
+            return await envoi.envoyer_fichier(
+                doc.original_path,
+                "application/pdf" if ext == "pdf" else "application/octet-stream")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
+    data = await run_in_threadpool(_lire, doc.original_path)
 
     if as_ == "pdf" and ext != "pdf":
         try:
@@ -790,8 +810,17 @@ async def preview_document(
             return Response(status_code=202, headers={"Cache-Control": "no-store",
                                                       "X-Render": "pending",
                                                       **_entetes_pages(job, doc.id)})
-        data = await run_in_threadpool(_lire, chemin)
         filigrane, cibles = pages_filigranees(user, doc, job.get("pages"))
+        if not filigrane and rendu == "full":
+            # Résultat terminé, montré en clair : en flux (M2). Le partiel,
+            # lui, est remplacé pendant la traduction : lu en entier.
+            try:
+                return await envoi.envoyer_fichier(
+                    chemin, "application/pdf",
+                    {"Cache-Control": "no-store", "X-Render": "full"})
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
+        data = await run_in_threadpool(_lire, chemin)
         if filigrane:
             # Même règle que /translate/partial : un plan d'essai ne reçoit
             # que des pixels, et seules les pages traduites sont à protéger.
@@ -848,10 +877,12 @@ async def preview_document(
     if clear and livrables is None:
         cached = render_cache.cache_valid(trad)
         if cached:
-            data = await run_in_threadpool(_lire, cached)
-            return Response(content=data, media_type="application/pdf",
-                            headers={"Cache-Control": "no-store",
-                                     "X-Render": "full"})
+            try:
+                return await envoi.envoyer_fichier(
+                    cached, "application/pdf",
+                    {"Cache-Control": "no-store", "X-Render": "full"})
+            except OSError:
+                pass        # cache effacé entre-temps : rendu normal
 
     def _build_complet() -> bytes:
         """Rendu INTÉGRAL, en PDF. Partiel : jamais conservé (voir `_traduction`)."""

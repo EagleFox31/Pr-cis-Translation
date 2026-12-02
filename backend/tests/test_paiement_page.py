@@ -147,23 +147,23 @@ async def run():
                not _may_read_clear(user, impaye))
 
             # ── Téléchargement ─────────────────────────────────────────────
-            res = await download_document(paye.id, user=user, db=db)
+            res = await racine.lu(await download_document(paye.id, user=user, db=db))
             txt = _texte(res.body)
             ok("DOWNLOAD  document payé : la traduction sort en clair",
                SECRET in txt, f"texte={txt[:40]!r}")
 
-            res = await download_document(impaye.id, user=user, db=db)
+            res = await racine.lu(await download_document(impaye.id, user=user, db=db))
             corps = json.loads(res.body)
             ok("DOWNLOAD  document impayé : 402 non_paye",
                res.status_code == 402 and corps.get("reason") == "non_paye",
                f"status={res.status_code} corps={corps}")
 
             # ── Aperçu ─────────────────────────────────────────────────────
-            res = await preview_document(paye.id, user=user, db=db)
+            res = await racine.lu(await preview_document(paye.id, user=user, db=db))
             ok("PREVIEW  document payé : lisible en clair",
                SECRET in _texte(res.body))
 
-            res = await preview_document(impaye.id, user=user, db=db)
+            res = await racine.lu(await preview_document(impaye.id, user=user, db=db))
             txt = _texte(res.body)
             ok("PREVIEW  document impayé : AUCUN mot extractible",
                SECRET not in txt and "contenu" not in txt, f"texte={txt[:40]!r}")
