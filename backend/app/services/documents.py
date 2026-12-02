@@ -165,7 +165,17 @@ def pages_word(file_bytes: bytes) -> int | None:
         return None
 
 
-def count_pages(file_bytes: bytes, ext: str) -> int:
+def _ouvrir_pdf(source: "bytes | str"):
+    """Ouvre un PDF donné en octets, ou par son chemin : `fitz` lit alors les
+    pages à la demande, sans charger le fichier (le dépôt n'a pas d'extension,
+    d'où le type explicite)."""
+    import fitz
+    if isinstance(source, str):
+        return fitz.open(source, filetype="pdf")
+    return fitz.open(stream=source, filetype="pdf")
+
+
+def count_pages(file_bytes: "bytes | str", ext: str) -> int:
     """Nombre de pages/diapositives du fichier déposé.
 
     Sert à FACTURER avant de traduire : sans sélection explicite, il faut bien
@@ -176,6 +186,9 @@ def count_pages(file_bytes: bytes, ext: str) -> int:
     coûterait « zéro page » serait une traduction gratuite illimitée pour qui
     sait fabriquer un en-tête invalide. Le vrai refus viendra de l'extraction,
     quelques lignes plus loin, avec un message qui parle.
+
+    Un PDF peut être donné par son chemin (lu à la demande) ; les autres
+    formats, en octets seulement.
     """
     # Office/TXT : l'extraction du texte valide d'abord le fichier (un faux
     # .docx est refusé ici ; LibreOffice, lui, en ferait une page de texte).
@@ -200,8 +213,7 @@ def count_pages(file_bytes: bytes, ext: str) -> int:
         return text_pages(words)
     try:
         if ext == "pdf":
-            import fitz
-            with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+            with _ouvrir_pdf(file_bytes) as doc:
                 return max(1, doc.page_count)
         if ext == "pptx":
             import io
@@ -213,7 +225,7 @@ def count_pages(file_bytes: bytes, ext: str) -> int:
     return 1
 
 
-def pages_avec_texte(file_bytes: bytes, ext: str) -> set[int] | None:
+def pages_avec_texte(file_bytes: "bytes | str", ext: str) -> set[int] | None:
     """Numéros (1-basés) des pages qui contiennent du texte extractible.
 
     `None` = « la question ne se pose pas » : format non concerné, ou fichier
@@ -245,8 +257,7 @@ def pages_avec_texte(file_bytes: bytes, ext: str) -> set[int] | None:
     if ext != "pdf":
         return None
     try:
-        import fitz
-        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        with _ouvrir_pdf(file_bytes) as doc:
             return {i + 1 for i, page in enumerate(doc)
                     if page.get_text().strip()}
     except Exception:

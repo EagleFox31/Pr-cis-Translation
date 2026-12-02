@@ -68,9 +68,10 @@ def taille(depot_id: str, user_id: int) -> tuple[str, int] | None:
         return None
 
 
-def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
-    """(nom, contenu) du dépôt, ou None s'il n'existe plus, a expiré ou
-    appartient à un autre compte (même réponse : on ne dit pas lequel)."""
+def fichier(depot_id: str, user_id: int) -> tuple[str, str] | None:
+    """(nom, chemin du fichier) du dépôt, sans le lire ; None dans les mêmes
+    cas que `lire`. Le fichier d'un dépôt n'est jamais réécrit : on peut le
+    lire à la demande pendant toute la requête."""
     dossier = _chemin(depot_id)
     if not dossier:
         return None
@@ -79,9 +80,22 @@ def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
             meta = json.load(f)
         if meta.get("user_id") != user_id or time.time() - meta.get("cree", 0) > CONSERVATION_S:
             return None
-        with open(os.path.join(dossier, "fichier"), "rb") as f:
-            return meta.get("nom") or "", f.read()
+        chemin = os.path.join(dossier, "fichier")
+        return (meta.get("nom") or "", chemin) if os.path.isfile(chemin) else None
     except (OSError, ValueError):
+        return None
+
+
+def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
+    """(nom, contenu) du dépôt, ou None s'il n'existe plus, a expiré ou
+    appartient à un autre compte (même réponse : on ne dit pas lequel)."""
+    trouve = fichier(depot_id, user_id)
+    if trouve is None:
+        return None
+    try:
+        with open(trouve[1], "rb") as f:
+            return trouve[0], f.read()
+    except OSError:
         return None
 
 

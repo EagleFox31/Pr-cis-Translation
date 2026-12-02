@@ -36,6 +36,7 @@ import fitz
 
 import engines
 from app.config import logger, note
+from app.core.files import taille_source
 from app.services import extension as ext_service
 from app.services import avis_document, images_document, ocr, ocr_file, ocr_pages, render_cache
 from engines import runtags
@@ -534,21 +535,23 @@ def _textes_diapositives(pptx_eng) -> list[str]:
             for f in fichiers]
 
 
-def _sauver_original(original_path: str, file_bytes: bytes) -> None:
+def _sauver_original(original_path: str, file_bytes: "bytes | str") -> None:
     """Pose l'original du job, sans jamais en laisser un incomplet.
 
     Il n'était écrit que s'il n'existait pas : écrit disque plein, il restait à
     0 octet, et chaque relance retombait sur ce fichier vide au lieu de le
     réécrire — le document devenait irrécupérable. Le dossier du job est nommé
     par l'empreinte des octets : à taille égale, le contenu est le même.
+    `file_bytes` : le contenu, ou le chemin du dépôt (copié sans être chargé).
     """
     try:
         taille = os.path.getsize(original_path)
     except OSError:
         taille = 0
-    if taille and (not file_bytes or taille == len(file_bytes)):
+    voulu = taille_source(file_bytes)
+    if taille and (not voulu or taille == voulu):
         return                  # déjà complet (ou rien de neuf pour le remplacer)
-    if not file_bytes:
+    if not voulu:
         raise ValueError("Fichier source vide : il doit être renvoyé.")
     ecrire_atomiquement(original_path, file_bytes)
 
@@ -560,27 +563,38 @@ def _original_complet(original_path: str, taille: int) -> bool:
         return False
 
 
-def _preparer_original(original_path: str, file_bytes: bytes) -> str | None:
+def _preparer_original(original_path: str, file_bytes: "bytes | str") -> str | None:
     """Écrit l'original dans un brouillon, AVANT le verrou du compte.
 
     Écrire 100 Mo sous le verrou faisait attendre toutes les autres demandes du
     même compte. Le brouillon vit à la racine du magasin, hors des dossiers de
     job : le ménage ne purge que ces dossiers, et un brouillon n'est cité par
     aucun document. Rend None si l'original est déjà complet (rien à écrire).
+
+    Donné par le chemin du dépôt, le brouillon en est un lien dur (aucune
+    copie ; le dépôt reste réutilisable, aucun des deux n'est jamais réécrit
+    sur place), ou à défaut une copie disque à disque.
     """
-    if not file_bytes or _original_complet(original_path, len(file_bytes)):
+    taille = taille_source(file_bytes)
+    if not taille or _original_complet(original_path, taille):
         return None
     job_dir = os.path.dirname(original_path)
     magasin = os.path.dirname(job_dir)
     os.makedirs(magasin, exist_ok=True)
     brouillon = os.path.join(
         magasin, f"{os.path.basename(job_dir)}.{uuid.uuid4().hex}.part")
+    if isinstance(file_bytes, str):
+        try:
+            os.link(file_bytes, brouillon)
+        except OSError:
+            shutil.copyfile(file_bytes, brouillon)
+        return brouillon
     with open(brouillon, "wb") as f:
         f.write(file_bytes)
     return brouillon
 
 
-def _poser_original(original_path: str, file_bytes: bytes, brouillon: str | None) -> None:
+def _poser_original(original_path: str, file_bytes: "bytes | str", brouillon: str | None) -> None:
     """Sous le verrou : un renommage du brouillon au lieu d'une écriture complète.
 
     Brouillon absent ou renommage refusé (fichier ouvert sous Windows) :
@@ -590,7 +604,7 @@ def _poser_original(original_path: str, file_bytes: bytes, brouillon: str | None
     # Une purge concurrente a pu effacer le dossier du job (encore cité par
     # aucun document) : il est recréé avant de poser l'original.
     os.makedirs(os.path.dirname(original_path), exist_ok=True)
-    if (brouillon and not _original_complet(original_path, len(file_bytes))
+    if (brouillon and not _original_complet(original_path, taille_source(file_bytes))
             and os.path.exists(brouillon)):
         try:
             os.replace(brouillon, original_path)
