@@ -360,6 +360,15 @@ async def test_routes(ok, deck: bytes, tmp):
             ok("ROUTE  page 7 : PDF de la diapositive 7",
                r.status_code == 200 and r.headers.get("content-type") == "application/pdf"
                and _texte(r.content) == "Diapo 7 A", f"{r.status_code}")
+            etag = r.headers.get("etag") or ""
+            ok("ROUTE  page 7 : private, no-cache + ETag",
+               r.headers.get("cache-control") == "private, no-cache" and etag.startswith('"'),
+               str(r.headers))
+            r2 = c.get(f"{base}/7", headers={**entetes(moi), "If-None-Match": etag})
+            ok("ROUTE  page 7 revalidée : 304 sans corps",
+               r2.status_code == 304 and r2.content == b"", r2.status_code)
+            r2 = c.get(f"{base}/7", headers={**entetes(autre), "If-None-Match": etag})
+            ok("ROUTE  page 7, autrui avec l'étiquette : 404", r2.status_code == 404, r2.status_code)
             r = c.get(f"{base}/26", headers=entetes(moi))
             ok("ROUTE  page hors deck : 404", r.status_code == 404, r.status_code)
             ok("ROUTE  document d'autrui : 404",
@@ -377,6 +386,10 @@ async def test_routes(ok, deck: bytes, tmp):
                f"{r.status_code} {r.text[:80]}")
             r = c.get(f"/api/preview/pages/25?upload_id={depot}", headers=h)
             ok("DEPOT  page 25", r.status_code == 200 and _texte(r.content) == "Diapo 25 A", r.status_code)
+            r2 = c.get(f"/api/preview/pages/25?upload_id={depot}",
+                       headers={**h, "If-None-Match": r.headers.get("etag") or ""})
+            ok("DEPOT  page 25 revalidée : 304", r2.status_code == 304
+               and r.headers.get("cache-control") == "private, no-cache", r2.status_code)
             r = c.get(f"/api/preview/pages?upload_id={depot}", headers=entetes(autre))
             ok("DEPOT  dépôt d'autrui : 410", r.status_code == 410, r.status_code)
             r = c.get(f"/api/preview/pages/1?upload_id={depot}", headers=entetes(autre))

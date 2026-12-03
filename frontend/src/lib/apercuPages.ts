@@ -13,14 +13,32 @@ export interface FichePages {
   tailles?: [number, number][];
 }
 
-/** Une page ouverte : le document pdf.js qui la porte et son numéro dedans. */
-interface PageOuverte { doc: any; page: number }
+/** Une page ouverte : le document pdf.js qui la porte et son numéro dedans.
+ *  `partage` : le document est l'aperçu de secours, fermé avec l'aperçu
+ *  seulement. */
+interface PageOuverte { doc: any; page: number; partage?: boolean }
 
 /** Pages déjà ouvertes, partagées par les fiches successives d'un même job.
  *  Clé : page, version et rendu (clair ou filigrané) ; `SECOURS` : l'aperçu
- *  entier du document, chargé une seule fois. */
+ *  entier du document, chargé une seule fois. Ordre d'insertion = ordre de
+ *  dernière lecture : la première clé est la moins récemment lue. */
 type Cache = Map<string, Promise<PageOuverte>>;
 const SECOURS = 'secours';
+
+/** Pages gardées ouvertes au plus (hors secours). Au-delà, la moins récemment
+ *  lue est fermée ; relue, elle revient du cache HTTP (304). Le lecteur ne
+ *  peint que la page affichée et prépare ses voisines : 24 laisse de la marge. */
+export const MAX_PAGES_OUVERTES = 24;
+
+/** Ordre de demande de chaque entrée : une version arrivée en retard ne ferme
+ *  jamais une version demandée après elle. */
+const ordre = new WeakMap<Promise<PageOuverte>, number>();
+let demandes = 0;
+
+function fermer(ouverte: Promise<PageOuverte>): void {
+  ouverte.then(({ doc, partage }) => (partage ? undefined : doc.destroy()))
+    .catch(() => { /* déjà fermé ou jamais ouvert */ });
+}
 
 /** Octets de l'aperçu entier du document enregistré (`null` : aucun). Sert,
  *  une fois la traduction finie, pour les pages que le serveur n'a pas rendues
@@ -82,16 +100,46 @@ export class ApercuPages extends Blob {
   }
 
   /** Ouvre (une fois) l'entrée `cle` du cache. Un échec n'y reste pas : la
-   *  demande suivante réessaie. */
+   *  demande suivante réessaie. Une page ouverte remplace aussitôt ses
+   *  versions précédentes (autre version ou autre rendu), qui sont fermées. */
   private memoriser(cle: string, charger: () => Promise<PageOuverte>): Promise<PageOuverte> {
-    let ouverte = this.cache.get(cle);
-    if (!ouverte) {
-      const p = charger();
-      p.catch(() => { if (this.cache.get(cle) === p) this.cache.delete(cle); });
-      this.cache.set(cle, p);
-      ouverte = p;
+    const deja = this.cache.get(cle);
+    if (deja) {
+      // Lue à l'instant : passe en fin d'ordre.
+      this.cache.delete(cle);
+      this.cache.set(cle, deja);
+      return deja;
     }
-    return ouverte;
+    const p = charger();
+    ordre.set(p, ++demandes);
+    this.cache.set(cle, p);
+    p.then(() => {
+      if (cle !== SECOURS && this.cache.get(cle) === p) this.fermerAnciennes(cle, p);
+    }, () => { if (this.cache.get(cle) === p) this.cache.delete(cle); });
+    this.borner();
+    return p;
+  }
+
+  /** Ferme les versions de la page de `cle` demandées avant `p`. */
+  private fermerAnciennes(cle: string, p: Promise<PageOuverte>): void {
+    const page = cle.slice(0, cle.indexOf(':') + 1);
+    const rang = ordre.get(p) ?? 0;
+    for (const [autre, ouverte] of [...this.cache]) {
+      if (autre !== cle && autre.startsWith(page) && (ordre.get(ouverte) ?? 0) < rang) {
+        this.cache.delete(autre);
+        fermer(ouverte);
+      }
+    }
+  }
+
+  /** Ferme les pages les moins récemment lues au-delà de `MAX_PAGES_OUVERTES`. */
+  private borner(): void {
+    const pages = [...this.cache.keys()].filter((c) => c !== SECOURS);
+    for (const cle of pages.slice(0, Math.max(0, pages.length - MAX_PAGES_OUVERTES))) {
+      const ouverte = this.cache.get(cle)!;
+      this.cache.delete(cle);
+      fermer(ouverte);
+    }
   }
 
   /** Page `n` dans l'aperçu entier du document (repli). */
@@ -99,7 +147,7 @@ export class ApercuPages extends Blob {
     return this.memoriser(SECOURS, async () => {
       const [buf, pdfjsLib] = await Promise.all([secours(), chargerPdfjs()]);
       return { doc: await pdfjsLib.getDocument({ data: buf }).promise, page: 1 };
-    }).then(({ doc }) => ({ doc, page: n }));
+    }).then(({ doc }) => ({ doc, page: n, partage: true }));
   }
 
   private ouvrir(n: number): Promise<PageOuverte> {
@@ -107,7 +155,8 @@ export class ApercuPages extends Blob {
     // Job déjà oublié par le serveur : inutile de redemander ses pages.
     if (secours && this.cache.has(SECOURS)) return this.depuisSecours(n, secours);
     return this.memoriser(this.cle(n), async () => {
-      const res = await fetch(this.url(n), { headers: this.enTetes(), cache: 'no-store' });
+      // Revalidée à chaque ouverture : 304 si la page n'a pas changé.
+      const res = await fetch(this.url(n), { headers: this.enTetes(), cache: 'no-cache' });
       if (res.status === 404 && secours) return this.depuisSecours(n, secours);
       if (!res.ok) throw new Error(`Page ${n} : ${res.status}`);
       const [buf, pdfjsLib] = await Promise.all([res.arrayBuffer(), chargerPdfjs()]);

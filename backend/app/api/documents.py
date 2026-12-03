@@ -9,7 +9,7 @@ import unicodedata
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi import Response
+from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from typing import Literal
 from fastapi.concurrency import run_in_threadpool
@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import TRANSLATIONS_DIR, logger
 from app.services import avis_document, beta, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage
 from app.services.beta_meter import BetaCost
+from app.services.reponse_page import reponse_page_pdf
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
 from app.services.documents import copie_du_document as _copie_du_document, copie_prevue as _copie_prevue
@@ -701,7 +702,8 @@ async def original_pages(doc_id: str, user: User = Depends(require_auth),
 
 
 @router.get("/{doc_id}/original/pages/{n}")
-async def original_page(doc_id: str, n: int, user: User = Depends(require_auth),
+async def original_page(doc_id: str, n: int, request: Request,
+                        user: User = Depends(require_auth),
                         db: AsyncSession = Depends(get_db)):
     """PDF d'une page de l'original, 404 tant qu'elle n'est pas convertie."""
     from app.services.office import empreinte_fichier, page_original
@@ -715,8 +717,7 @@ async def original_page(doc_id: str, n: int, user: User = Depends(require_auth),
     data = await run_in_threadpool(page_original, empreinte, n)
     if data is None:
         raise HTTPException(status_code=404, detail="Page pas encore prête.")
-    return Response(content=data, media_type="application/pdf",
-                    headers={"Cache-Control": "no-store"})
+    return await reponse_page_pdf(request, data)
 
 
 # ── GET /documents/{id}/preview ──────────────────────────────────────────────

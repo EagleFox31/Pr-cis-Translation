@@ -32,6 +32,7 @@ from app.models import (Document, User, get_plan_page_limit,
                         get_plan_monthly_pages, is_paid_plan,
                         KIND_CREDITS, KIND_FREE_OFFER, KIND_PLAN)
 from app.rate_limit import verify_api_key
+from app.services.reponse_page import reponse_page_pdf
 from app.services.documents import acces_archive, FORMATS_LIBRES
 from app.services.documents import (build_job_paths, cap_pages_for_plan,
                                     count_pages, pages_avec_texte, pages_faites,
@@ -271,7 +272,7 @@ async def preview_pages_fiche(upload_id: str = Query(...),
 
 
 @router.get("/api/preview/pages/{n}")
-async def preview_page(n: int, upload_id: str = Query(...),
+async def preview_page(n: int, request: Request, upload_id: str = Query(...),
                        x_api_key: str = Header(None),
                        current_user: "User" = Depends(require_auth)):
     """PDF d'une page d'un fichier déposé, 404 tant qu'elle n'est pas prête."""
@@ -287,8 +288,7 @@ async def preview_page(n: int, upload_id: str = Query(...),
     data = await run_in_threadpool(page_original, empreinte, n)
     if data is None:
         raise HTTPException(status_code=404, detail="Page pas encore prête.")
-    return Response(content=data, media_type="application/pdf",
-                    headers={"Cache-Control": "no-store"})
+    return await reponse_page_pdf(request, data)
 
 
 async def _save_document_for_user(user: "User | None", db: "AsyncSession",
@@ -1293,7 +1293,7 @@ def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
 
 
 @router.get("/api/translate/partial/{job_id}/pages/{n}")
-async def translation_partial_page(job_id: str, n: int,
+async def translation_partial_page(job_id: str, n: int, request: Request,
                                    x_api_key: str = Header(None),
                                    current_user: "User" = Depends(require_auth),
                                    db: AsyncSession = Depends(get_db)):
@@ -1310,8 +1310,7 @@ async def translation_partial_page(job_id: str, n: int,
         _lire_page_servie, os.path.join(dossier, f"{n}.pdf"), a_filigraner)
     if data is None:
         raise HTTPException(status_code=404, detail="Page introuvable.")
-    return Response(content=data, media_type="application/pdf",
-                    headers={"Cache-Control": "no-store"})
+    return await reponse_page_pdf(request, data)
 
 
 @router.get("/api/translate/result/{job_id}")

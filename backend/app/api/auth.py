@@ -424,11 +424,16 @@ async def refresh(body: RefreshBody, db: AsyncSession = Depends(get_db)):
 
 @router.post("/logout")
 async def logout(
+    response: Response,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    """Révoque les sessions du site ; celle de l'extension a sa propre sortie."""
+    """Révoque les sessions du site ; celle de l'extension a sa propre sortie.
+    Vide le cache HTTP du navigateur : les pages d'aperçu y sont gardées pour
+    être revalidées (`services/reponse_page.py`), elles ne doivent pas rester
+    lisibles sur un poste partagé après la sortie."""
     await revoke_user_tokens(db, user.id, client="site")
+    response.headers["Clear-Site-Data"] = '"cache"'
     return {"message": "Déconnecté."}
 
 

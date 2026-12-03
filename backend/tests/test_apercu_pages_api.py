@@ -127,11 +127,30 @@ async def run():
 
             # ── Page, compte payant : le clair ─────────────────────────────
             r = client.get(f"{base}/{j_payant}/pages/1", headers=h_payant)
-            ok("PAGE  payant : 200 application/pdf no-store",
+            ok("PAGE  payant : 200 application/pdf, private no-cache + ETag",
                r.status_code == 200
                and r.headers.get("content-type") == "application/pdf"
-               and r.headers.get("cache-control") == "no-store",
-               f"{r.status_code} {r.headers.get('content-type')}")
+               and r.headers.get("cache-control") == "private, no-cache"
+               and (r.headers.get("etag") or "").startswith('"'),
+               f"{r.status_code} {r.headers}")
+            etag = r.headers.get("etag") or ""
+            r2 = client.get(f"{base}/{j_payant}/pages/1",
+                            headers={**h_payant, "If-None-Match": etag})
+            ok("PAGE  payant : revalidation inchangée -> 304 sans corps",
+               r2.status_code == 304 and r2.content == b""
+               and r2.headers.get("etag") == etag, f"{r2.status_code}")
+            r2 = client.get(f"{base}/{j_payant}/pages/1",
+                            headers={**h_payant, "If-None-Match": "W/" + etag})
+            ok("PAGE  payant : étiquette faible (proxy) -> 304", r2.status_code == 304,
+               f"{r2.status_code}")
+            r2 = client.get(f"{base}/{j_payant}/pages/1",
+                            headers={**h_payant, "If-None-Match": '"autre"'})
+            ok("PAGE  payant : autre étiquette -> 200 avec corps",
+               r2.status_code == 200 and r2.content == r.content, f"{r2.status_code}")
+            r2 = client.get(f"{base}/{j_payant}/pages/1",
+                            headers={**h_libre, "If-None-Match": etag})
+            ok("PAGE  job d'autrui avec l'étiquette : pas de 304",
+               r2.status_code in (403, 404), f"{r2.status_code}")
             ok("PAGE  payant : texte lisible en clair",
                r.status_code == 200 and SECRET in _texte(r.content))
             ok("PAGE  payant : aucun .wm.pdf créé",
@@ -140,11 +159,13 @@ async def run():
             # ── Page, compte free : rastérisée ─────────────────────────────
             wm = os.path.join(pages, "1.wm.pdf")
             r = client.get(f"{base}/{j_libre}/pages/1", headers=h_libre)
-            ok("PAGE  free : 200 application/pdf no-store",
+            ok("PAGE  free : 200 application/pdf, private no-cache",
                r.status_code == 200
                and r.headers.get("content-type") == "application/pdf"
-               and r.headers.get("cache-control") == "no-store",
+               and r.headers.get("cache-control") == "private, no-cache",
                f"{r.status_code} {r.headers.get('content-type')}")
+            etag_wm = r.headers.get("etag") or ""
+            ok("PAGE  free : étiquette distincte du clair", etag_wm and etag_wm != etag)
             ok("PAGE  free : AUCUN mot extractible",
                r.status_code == 200 and SECRET not in _texte(r.content))
             ok("PAGE  free : 1.wm.pdf créé", os.path.isfile(wm))
@@ -162,7 +183,11 @@ async def run():
                "versions['2'] inchangée",
                v1.get("1") != v0.get("1") and v1.get("2") == v0.get("2"),
                f"{v0} -> {v1}")
-            r = client.get(f"{base}/{j_libre}/pages/1", headers=h_libre)
+            r = client.get(f"{base}/{j_libre}/pages/1",
+                           headers={**h_libre, "If-None-Match": etag_wm})
+            ok("PAGE  free : page refaite -> 200 et nouvelle étiquette malgré If-None-Match",
+               r.status_code == 200 and r.headers.get("etag") not in ("", None, etag_wm),
+               f"{r.status_code}")
             ok("PAGE  free : régénérée après réécriture de la page",
                r.status_code == 200 and os.path.getmtime(wm) != m1
                and SECRET not in _texte(r.content)
@@ -204,6 +229,12 @@ async def run():
             r = client.get(f"{base}/{j_libre}/pages/1", headers=sans)
             ok("VISITEUR  page sans session refusée (401)",
                r.status_code == 401, f"status={r.status_code}")
+
+            # ── Déconnexion : les pages gardées par le navigateur partent ──
+            r = client.post("/api/auth/logout", headers=h_payant)
+            ok("DECONNEXION  Clear-Site-Data: \"cache\"",
+               r.status_code == 200 and r.headers.get("clear-site-data") == '"cache"',
+               f"{r.status_code} {r.headers.get('clear-site-data')}")
     finally:
         for jid in ids:
             jobs.forget(jid)
