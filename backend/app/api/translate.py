@@ -41,7 +41,8 @@ from app.config import (LIMITE_APERCU_PDF, LIMITE_ENVOI, LIMITE_SUIVI,
 from app.rate_limit import limite, verify_api_key
 from app.services.documents import acces_archive, FORMATS_LIBRES
 from app.services.documents import (build_job_paths, cap_pages_for_plan,
-                                    count_pages, pages_avec_texte, pages_faites,
+                                    count_pages, LectureDisque,
+                                    pages_avec_texte, pages_faites,
                                     pages_selectionnees, reglages_de,
                                     translation_path_for)
 from app.services import depots, memoire, stockage, usage
@@ -88,6 +89,26 @@ def _efface_brouillons(f):
                     pass
             _BROUILLONS.reset(jeton)
     return enveloppe
+
+
+async def _sur_le_depot(source: "bytes | str", fn, *args):
+    """Lance `fn` hors de la boucle. Pour un PDF lu depuis son dépôt (`source`
+    est un chemin), avant tout débit : un dépôt purgé entre-temps répond 410
+    (le navigateur renvoie alors le fichier), toute autre erreur de lecture ou
+    d'écriture du disque 503 — jamais une page facturée au hasard. Par octets,
+    les erreurs passent telles quelles."""
+    try:
+        return await run_in_threadpool(fn, *args)
+    except FileNotFoundError:
+        if not isinstance(source, str):
+            raise
+        raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+    except OSError as e:
+        if not isinstance(source, str) and not isinstance(e, LectureDisque):
+            raise
+        logger.warning("Lecture du dépôt impossible : %s", e)
+        raise HTTPException(status_code=503,
+                            detail="Lecture du fichier momentanément impossible. Réessayez.")
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -568,7 +589,7 @@ async def translate_endpoint(
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté : .{ext}")
 
-    taille = await run_in_threadpool(taille_source, source)
+    taille = await _sur_le_depot(source, taille_source, source)
     if taille > MAX_FILE_SIZE:
         raise HTTPException(status_code=400, detail=f"Fichier trop volumineux ({taille/(1024*1024):.1f} Mo, max 100 Mo).")
 
@@ -646,7 +667,7 @@ async def translate_endpoint(
         # Les quotas bêta Office ont leurs propres unités ; leur extraction
         # est déjà mesurée ci-dessous. Le comptage normal n'appelle aucune IA.
         nb_pages = (1 if beta_mode and ext in ("docx", "xlsx") else
-                    await run_in_threadpool(count_pages, source, ext))
+                    await _sur_le_depot(source, count_pages, source, ext))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if pages_set and any(p < 1 or p > nb_pages for p in pages_set):
@@ -682,7 +703,7 @@ async def translate_endpoint(
     # Pages sans texte : lues par le moteur, une à une, pendant le travail. Toutes
     # restent visées et réservées ; la clôture rembourse celles qui ne se lisent
     # pas. Seule une panne du service se refuse dès l'envoi.
-    lisibles = await run_in_threadpool(pages_avec_texte, source, ext)
+    lisibles = await _sur_le_depot(source, pages_avec_texte, source, ext)
     scans: set[int] = set()
     if lisibles is not None:
         scans = (pages_set or set(range(1, nb_pages + 1))) - lisibles
@@ -742,14 +763,10 @@ async def translate_endpoint(
     # Empreinte et brouillon de l'original AVANT le verrou du compte : sur un
     # gros fichier, ces deux passes sur les octets tenaient le verrou plusieurs
     # secondes et faisaient attendre les autres demandes du même compte.
-    try:
-        file_hash = await run_in_threadpool(get_file_hash, source)
-    except FileNotFoundError:
-        # Dépôt effacé depuis (purge de 24 h) : le navigateur renvoie le fichier.
-        raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+    file_hash = await _sur_le_depot(source, get_file_hash, source)
     job_dir, lang_dir = build_job_paths(file_hash, target_lang)
     original_path = os.path.join(job_dir, f"original.{ext}")
-    brouillon = await run_in_threadpool(_preparer_original, original_path, source)
+    brouillon = await _sur_le_depot(source, _preparer_original, original_path, source, taille)
     if brouillon:
         _BROUILLONS.get().append(brouillon)
 
@@ -1070,7 +1087,7 @@ async def translate_endpoint(
         # L'original est posé ICI, pas par le worker : un job mis en pause ou
         # annulé avant de démarrer doit rester reprenable, donc avoir son
         # original sur disque (la reprise le relit).
-        await run_in_threadpool(_poser_original, original_path, source, brouillon)
+        await _sur_le_depot(source, _poser_original, original_path, source, brouillon, taille)
         document_id = await _save_document_for_user(
                                       current_user, db, job_id, filename,
                                       target_lang, original_path, taille,
@@ -1105,7 +1122,7 @@ async def translate_endpoint(
     # « translating » pour toujours. Soumis quand même, le job ne trouve pas
     # l'original, se ferme en erreur et rembourse (`_relire_original`).
     try:
-        await run_in_threadpool(_sauver_original, original_path, source)
+        await run_in_threadpool(_sauver_original, original_path, source, taille)
     except Exception as e:
         logger.error("Job %s : original non reposé (%s) : %s", job_id, original_path, e)
 

@@ -165,14 +165,31 @@ def pages_word(file_bytes: bytes) -> int | None:
         return None
 
 
+class LectureDisque(OSError):
+    """Le PDF déposé n'a pas pu être lu sur le disque (trop de fichiers
+    ouverts, mémoire, verrou passager). Ce n'est pas un PDF illisible : le
+    facturer « 1 page » laisserait traduire tout le document pour une page."""
+
+
 def _ouvrir_pdf(source: "bytes | str"):
     """Ouvre un PDF donné en octets, ou par son chemin : `fitz` lit alors les
     pages à la demande, sans charger le fichier (le dépôt n'a pas d'extension,
-    d'où le type explicite)."""
+    d'où le type explicite).
+
+    Par chemin, seul un contenu invalide (`FileDataError`) reste « illisible » ;
+    un fichier disparu lève `FileNotFoundError`, toute autre erreur
+    `LectureDisque`."""
     import fitz
-    if isinstance(source, str):
+    if not isinstance(source, str):
+        return fitz.open(stream=source, filetype="pdf")
+    try:
         return fitz.open(source, filetype="pdf")
-    return fitz.open(stream=source, filetype="pdf")
+    except fitz.FileDataError:
+        raise
+    except Exception as e:
+        if not os.path.exists(source):
+            raise FileNotFoundError(source) from e
+        raise LectureDisque(f"PDF déposé non lu sur le disque : {e}") from e
 
 
 def count_pages(file_bytes: "bytes | str", ext: str) -> int:
@@ -220,6 +237,8 @@ def count_pages(file_bytes: "bytes | str", ext: str) -> int:
 
             from pptx import Presentation
             return max(1, len(Presentation(io.BytesIO(file_bytes)).slides))  # pyrefly: ignore[not-callable]
+    except (FileNotFoundError, LectureDisque):
+        raise           # le disque, pas le fichier : rien à facturer ici
     except Exception:
         logger.warning("Comptage de pages impossible (%s) — facturé 1 page.", ext)
     return 1
@@ -260,7 +279,13 @@ def pages_avec_texte(file_bytes: "bytes | str", ext: str) -> set[int] | None:
         with _ouvrir_pdf(file_bytes) as doc:
             return {i + 1 for i, page in enumerate(doc)
                     if page.get_text().strip()}
+    except (FileNotFoundError, LectureDisque):
+        raise           # sans cette analyse, les scans ne seraient ni lus ni remboursés
     except Exception:
+        # Pendant le parcours, le fichier est déjà ouvert : une erreur vient du
+        # contenu (même repli que par octets), sauf si le dépôt a disparu.
+        if isinstance(file_bytes, str) and not os.path.exists(file_bytes):
+            raise FileNotFoundError(file_bytes) from None
         # Illisible : on ne prétend rien. `count_pages` facturera 1 page et le
         # refus viendra de l'extraction, avec un message qui parle.
         logger.warning("Analyse du texte impossible (%s) — document traité "

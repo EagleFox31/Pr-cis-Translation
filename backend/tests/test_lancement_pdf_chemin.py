@@ -7,7 +7,9 @@
     dépôt reste intact et relisible ;
   • `_sauver_original` et `ecrire_atomiquement` copient un chemin ;
   • `_fichier_recu(chemin_pdf=True)` rend le chemin d'un PDF déposé, les octets
-    d'un autre format, 410 pour un autre compte ; la part du budget est prise.
+    d'un autre format, 410 pour un autre compte ; la part du budget est prise ;
+  • une erreur du disque remonte (jamais « 1 page ») ; dépôt disparu avant le
+    débit : 410, lecture impossible : 503 ; brouillon daté et nettoyé.
 
 Exécution :  backend/venv/Scripts/python.exe -X utf8 backend/tests/test_lancement_pdf_chemin.py
 """
@@ -29,7 +31,8 @@ from fastapi import HTTPException                          # noqa: E402
 
 from app.core.files import get_file_hash, taille_source    # noqa: E402
 from app.services import depots                            # noqa: E402
-from app.services.documents import count_pages, pages_avec_texte  # noqa: E402
+from app.services.documents import (LectureDisque, count_pages,  # noqa: E402
+                                    pages_avec_texte)
 from app.services.progressive_preview import ecrire_atomiquement  # noqa: E402
 from app.services.translation_runner import (_poser_original,     # noqa: E402
                                              _preparer_original,
@@ -173,6 +176,101 @@ def test_fichier_recu(d: str) -> None:
             assert e.status_code == 410, e.status_code
 
 
+def test_erreur_disque(d: str) -> None:
+    """Une lecture du disque ratée n'est pas un PDF illisible : rien n'est
+    compté « 1 page », l'erreur remonte (503 ou 410 à la route)."""
+    chemin = os.path.join(d, "fichier")
+    _ecrire(chemin, PDF)
+    with patch("fitz.open", side_effect=RuntimeError("Too many open files")):
+        for f in (count_pages, pages_avec_texte):
+            try:
+                f(chemin, "pdf")
+                raise AssertionError(f"{f.__name__} : LectureDisque attendue")
+            except LectureDisque:
+                pass
+    os.remove(chemin)
+    for f in (count_pages, pages_avec_texte):
+        try:
+            f(chemin, "pdf")
+            raise AssertionError(f"{f.__name__} : FileNotFoundError attendue")
+        except FileNotFoundError:
+            pass
+
+
+def test_brouillon(d: str) -> None:
+    depot = os.path.join(d, "fichier")
+    _ecrire(depot, PDF)
+    vieux = time.time() - 7200
+    os.utime(depot, (vieux, vieux))
+    original = os.path.join(d, "magasin", "abc", "original.pdf")
+    magasin = os.path.dirname(os.path.dirname(original))
+    # Lien dur daté de maintenant : le ménage ne le prend pas pour abandonné.
+    brouillon = _preparer_original(original, depot, len(PDF))
+    assert time.time() - os.path.getmtime(brouillon) < 60
+    os.remove(brouillon)
+    # Copie interrompue (disque plein) : aucun brouillon partiel ne reste.
+    def copie_coupee(_src, dst):
+        _ecrire(dst, PDF[:100])
+        raise OSError("disque plein")
+
+    with patch("app.services.translation_runner.os.link", side_effect=OSError("autre disque")), \
+         patch("app.services.translation_runner.shutil.copyfile", side_effect=copie_coupee):
+        try:
+            _preparer_original(original, depot, len(PDF))
+            raise AssertionError("OSError attendue")
+        except OSError:
+            pass
+    assert not [n for n in os.listdir(magasin) if n.endswith(".part")]
+    # Dépôt purgé avant la préparation : FileNotFoundError, aucun brouillon.
+    os.remove(depot)
+    try:
+        _preparer_original(original, depot, len(PDF))
+        raise AssertionError("FileNotFoundError attendue")
+    except FileNotFoundError:
+        pass
+    assert not [n for n in os.listdir(magasin) if n.endswith(".part")]
+    # Original déjà complet, taille connue : le dépôt purgé n'est pas relu.
+    os.makedirs(os.path.dirname(original), exist_ok=True)
+    _ecrire(original, PDF)
+    _sauver_original(original, depot, len(PDF))
+    _poser_original(original, depot, None, len(PDF))
+    assert _lire(original) == PDF
+
+
+def test_route_depot(d: str) -> None:
+    """Avant le débit : dépôt disparu → 410, lecture impossible → 503 ; par
+    octets, l'erreur n'est pas déguisée."""
+    from app.api.translate import _sur_le_depot
+    chemin = os.path.join(d, "absent")
+
+    def leve(e):
+        def f(*_):
+            raise e
+        return f
+
+    for source, err, code in ((chemin, FileNotFoundError(chemin), 410),
+                              (chemin, LectureDisque("EMFILE"), 503),
+                              (chemin, PermissionError("EACCES"), 503)):
+        try:
+            asyncio.run(_sur_le_depot(source, leve(err)))
+            raise AssertionError(f"{code} attendu")
+        except HTTPException as e:
+            assert e.status_code == code, e.status_code
+    try:
+        asyncio.run(_sur_le_depot(PDF, leve(FileNotFoundError("x"))))
+        raise AssertionError("FileNotFoundError attendue")
+    except FileNotFoundError:
+        pass
+    try:
+        asyncio.run(_sur_le_depot(PDF, leve(OSError("disque plein"))))
+        raise AssertionError("OSError attendue")
+    except HTTPException:
+        raise AssertionError("par octets, l'erreur ne devient pas 503")
+    except OSError:
+        pass
+    assert asyncio.run(_sur_le_depot(chemin, lambda a: a + 1, 1)) == 2
+
+
 def run() -> bool:
     ok = True
     print("Lancement d'un PDF lu depuis le disque (B léger)")
@@ -181,7 +279,10 @@ def run() -> bool:
                    ("original posé depuis le dépôt, dépôt intact", test_original_depuis_depot),
                    ("lien dur refusé : copie disque à disque", test_lien_refuse_copie),
                    ("sauver et écrire depuis un chemin", test_sauver_et_ecrire_par_chemin),
-                   ("_fichier_recu : chemin du PDF, octets sinon, 410", test_fichier_recu)]:
+                   ("_fichier_recu : chemin du PDF, octets sinon, 410", test_fichier_recu),
+                   ("erreur du disque : remontée, jamais « 1 page »", test_erreur_disque),
+                   ("brouillon daté, nettoyé, dépôt purgé non relu", test_brouillon),
+                   ("route : 410 dépôt disparu, 503 disque", test_route_depot)]:
         d = tempfile.mkdtemp(prefix="pdf_chemin_test_")
         try:
             f(d)

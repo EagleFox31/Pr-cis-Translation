@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import re
+import contextlib
 import shutil
 import tempfile
 import threading
@@ -535,7 +536,8 @@ def _textes_diapositives(pptx_eng) -> list[str]:
             for f in fichiers]
 
 
-def _sauver_original(original_path: str, file_bytes: "bytes | str") -> None:
+def _sauver_original(original_path: str, file_bytes: "bytes | str",
+                     taille: int | None = None) -> None:
     """Pose l'original du job, sans jamais en laisser un incomplet.
 
     Il n'était écrit que s'il n'existait pas : écrit disque plein, il restait à
@@ -543,13 +545,15 @@ def _sauver_original(original_path: str, file_bytes: "bytes | str") -> None:
     réécrire — le document devenait irrécupérable. Le dossier du job est nommé
     par l'empreinte des octets : à taille égale, le contenu est le même.
     `file_bytes` : le contenu, ou le chemin du dépôt (copié sans être chargé).
+    `taille` : celle de la source, si déjà connue ; le dépôt n'est alors relu
+    que s'il faut vraiment le copier (purgé depuis, il ne manque qu'à ce moment).
     """
     try:
-        taille = os.path.getsize(original_path)
+        actuelle = os.path.getsize(original_path)
     except OSError:
-        taille = 0
-    voulu = taille_source(file_bytes)
-    if taille and (not voulu or taille == voulu):
+        actuelle = 0
+    voulu = taille_source(file_bytes) if taille is None else taille
+    if actuelle and (not voulu or actuelle == voulu):
         return                  # déjà complet (ou rien de neuf pour le remplacer)
     if not voulu:
         raise ValueError("Fichier source vide : il doit être renvoyé.")
@@ -563,7 +567,8 @@ def _original_complet(original_path: str, taille: int) -> bool:
         return False
 
 
-def _preparer_original(original_path: str, file_bytes: "bytes | str") -> str | None:
+def _preparer_original(original_path: str, file_bytes: "bytes | str",
+                       taille: int | None = None) -> str | None:
     """Écrit l'original dans un brouillon, AVANT le verrou du compte.
 
     Écrire 100 Mo sous le verrou faisait attendre toutes les autres demandes du
@@ -575,7 +580,8 @@ def _preparer_original(original_path: str, file_bytes: "bytes | str") -> str | N
     copie ; le dépôt reste réutilisable, aucun des deux n'est jamais réécrit
     sur place), ou à défaut une copie disque à disque.
     """
-    taille = taille_source(file_bytes)
+    if taille is None:
+        taille = taille_source(file_bytes)
     if not taille or _original_complet(original_path, taille):
         return None
     job_dir = os.path.dirname(original_path)
@@ -586,15 +592,30 @@ def _preparer_original(original_path: str, file_bytes: "bytes | str") -> str | N
     if isinstance(file_bytes, str):
         try:
             os.link(file_bytes, brouillon)
+        except FileNotFoundError:
+            raise                           # dépôt purgé : rien à copier
         except OSError:
-            shutil.copyfile(file_bytes, brouillon)
+            try:
+                shutil.copyfile(file_bytes, brouillon)
+            except BaseException:
+                # Copie interrompue (disque plein) : pas encore inscrit pour le
+                # ménage de fin de requête, le brouillon partiel est effacé ici.
+                with contextlib.suppress(OSError):
+                    os.remove(brouillon)
+                raise
+        else:
+            # Le lien garde la date du dépôt : daté de maintenant, il n'a pas
+            # l'air d'un brouillon abandonné pour le ménage (délai d'une heure).
+            with contextlib.suppress(OSError):
+                os.utime(brouillon)
         return brouillon
     with open(brouillon, "wb") as f:
         f.write(file_bytes)
     return brouillon
 
 
-def _poser_original(original_path: str, file_bytes: "bytes | str", brouillon: str | None) -> None:
+def _poser_original(original_path: str, file_bytes: "bytes | str", brouillon: str | None,
+                    taille: int | None = None) -> None:
     """Sous le verrou : un renommage du brouillon au lieu d'une écriture complète.
 
     Brouillon absent ou renommage refusé (fichier ouvert sous Windows) :
@@ -604,14 +625,16 @@ def _poser_original(original_path: str, file_bytes: "bytes | str", brouillon: st
     # Une purge concurrente a pu effacer le dossier du job (encore cité par
     # aucun document) : il est recréé avant de poser l'original.
     os.makedirs(os.path.dirname(original_path), exist_ok=True)
-    if (brouillon and not _original_complet(original_path, taille_source(file_bytes))
+    if taille is None:
+        taille = taille_source(file_bytes)
+    if (brouillon and not _original_complet(original_path, taille)
             and os.path.exists(brouillon)):
         try:
             os.replace(brouillon, original_path)
             return
         except OSError:
             pass
-    _sauver_original(original_path, file_bytes)
+    _sauver_original(original_path, file_bytes, taille)
 
 
 # ── Reprise PPTX : chaque diapositive traduite est gardée dès qu'elle est finie ─
