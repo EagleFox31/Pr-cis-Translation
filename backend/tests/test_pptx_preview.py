@@ -695,7 +695,7 @@ async def test_cache_apercu(ok) -> None:
             ok("CACHE  page 2 : rend le même document",
                bytes(r2.body) == bytes(r1.body))
             ok("CACHE  le rendu est bien conservé sur disque",
-               render_cache.cache_valid(trad) is not None)
+               render_cache.cache_valid(trad, "pptx") is not None)
 
             # ── Le panneau SOURCE ────────────────────────────────────────
             # Il restait blanc : le client téléchargeait le PPTX natif puis le

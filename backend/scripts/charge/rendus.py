@@ -7,7 +7,8 @@ créés) : des threads simples conviennent mieux que Locust. Python système
        chaque événement de page relance /partial, comme le site.
   S5 : 5 gros PDF traduits, rendus effacés, puis 4 téléchargements simultanés par document.
   S7 : PPTX et DOCX traduits et ouverts une fois (rendu en cache), puis le
-       lendemain d'une mise à jour du moteur PDF (rendus renommés) : 10 ouvertures.
+       lendemain d'une mise à jour des moteurs PPTX et DOCX (rendus renommés) :
+       10 ouvertures. Depuis M3, une mise à jour du moteur PDF ne les touche plus.
 """
 import glob
 import json
@@ -207,7 +208,8 @@ def s7(sortie):
     with ThreadPoolExecutor(10) as ex:
         premiere = list(ex.map(ouvrir, jobs))
         chaud = list(ex.map(ouvrir, jobs))
-    # Mise à jour du moteur PDF : la version dans le nom des rendus change.
+    # Mise à jour des moteurs PPTX et DOCX : la version dans le nom des rendus
+    # change (depuis M3, celle du moteur PDF n'entre plus dans leur nom).
     rendus = rendus_presents()
     for f in rendus:
         os.replace(f, f.replace(".render.", ".render.ancien-"))

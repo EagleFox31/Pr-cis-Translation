@@ -13,6 +13,11 @@ ETAT A LA 1.0.0
 LIMITE CONNUE
   Pas de notion de PAGE a l'extraction : un plan limite en pages ne peut pas
   selectionner, et le format est refuse en amont pour ces plans.
+CACHE D'APERCU
+  Cette version entre dans le nom des apercus en cache
+  (`<traduction>.render.docx-<version>.pdf`) : l'incrementer les rend
+  introuvables. Une montee de LibreOffice qui change le rendu s'annonce
+  aussi en incrementant cette version.
 """
 
 __version__ = "1.0.0"

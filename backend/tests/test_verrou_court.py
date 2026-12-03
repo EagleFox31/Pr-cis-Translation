@@ -71,7 +71,7 @@ class Brouillon(unittest.TestCase):
         for p in (vieux, recent):
             open(p, "wb").close()
         os.utime(vieux, (time.time() - 7200, time.time() - 7200))
-        balayer_magasin(set(), "v", magasin=self.magasin)
+        balayer_magasin(set(), {"pdf": "v"}, magasin=self.magasin)
         self.assertEqual(self.parts(), ["x.recent.part"])
 
     def test_menage_efface_les_vieux_temporaires_d_un_job_cite(self):
@@ -82,7 +82,7 @@ class Brouillon(unittest.TestCase):
         for p in (vieux, recent):
             open(p, "wb").close()
         os.utime(vieux, (time.time() - 7200, time.time() - 7200))
-        balayer_magasin({self.original}, "v", magasin=self.magasin)
+        balayer_magasin({self.original}, {"pdf": "v"}, magasin=self.magasin)
         self.assertEqual(sorted(os.listdir(job)),
                          ["original.pdf", "original.pdf.4.5.6.tmp"])
 

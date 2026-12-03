@@ -538,13 +538,13 @@ async def download_document(
             # Même verrou par document que l'aperçu : un deuxième clic (ou un
             # aperçu) pendant le rendu attend et reprend le résultat en cache.
             with render_cache.build_lock(trad):
-                cached = render_cache.cache_valid(trad)
+                cached = render_cache.cache_valid(trad, ext)
                 if cached:
                     with open(cached, "rb") as f:
                         return f.read()
                 marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
                 data = _render_or_404(doc, ext, trad=trad)
-                render_cache.store_render(data, trad, marque, avant)
+                render_cache.store_render(data, trad, marque, avant, ext=ext)
                 return data
         # Format natif non-PDF : jamais le cache d'aperçu.
         return _render_or_404(doc, ext, trad=trad)
@@ -562,7 +562,7 @@ async def download_document(
     # normal, où `_build` ne s'exécute jamais sans sa place.
     data = None
     if ext == "pdf" and livrables is None:
-        cache = render_cache.cache_valid(trad)
+        cache = render_cache.cache_valid(trad, ext)
         # Rien à retirer : le rendu en cache EST le fichier livré, envoyé en
         # flux sans passer par la mémoire (M2).
         if cache and not retirer and not await run_in_threadpool(
@@ -738,7 +738,7 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
     Un partiel, lui, n'est ni lu ni écrit dans le cache (voir `_traduction`).
     """
     with render_cache.build_lock(trad):
-        cached = render_cache.cache_valid(trad)
+        cached = render_cache.cache_valid(trad, ext)
         if cached:
             with open(cached, "rb") as f:
                 return f.read()
@@ -746,7 +746,7 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
         data = _render_or_404(doc, ext, only_pages=None, trad=trad)
         if ext != "pdf":
             data = convert_to_pdf_bytes(data, ext)
-        render_cache.store_render(data, trad, marque, avant)
+        render_cache.store_render(data, trad, marque, avant, ext=ext)
         return data
 
 
@@ -875,7 +875,7 @@ async def preview_document(
     # demande, et rastériser 285 pages par requête coûterait plus que ce qu'on
     # évite.
     if clear and livrables is None:
-        cached = render_cache.cache_valid(trad)
+        cached = render_cache.cache_valid(trad, ext)
         if cached:
             try:
                 return await envoi.envoyer_fichier(

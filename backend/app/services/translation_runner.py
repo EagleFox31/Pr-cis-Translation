@@ -1659,7 +1659,8 @@ def run_pdf_v2_job(
         if not budget:
             try:
                 with open(output_path, "rb") as f:
-                    render_cache.store_render(f.read(), translation_path, marque)
+                    render_cache.store_render(f.read(), translation_path, marque,
+                                              ext="pdf")
             except OSError as e:
                 logger.warning("Rendu du job non conservé : %s", e)
 

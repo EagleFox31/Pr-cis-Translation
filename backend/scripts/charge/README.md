@@ -25,6 +25,6 @@ Variables utiles :
 `python rendus.py <etiquette> S4 S5 S7` joue les scénarios qui suivent des documents précis, contre un backend déjà lancé sur le port 8012 (Python système avec `requests`, `psutil` et PyMuPDF) :
 - S4 : dix visiteurs gratuits suivent la traduction de `diapos.pptx` ; chaque page traduite relance l'aperçu partiel filigrané, comme le site.
 - S5 : cinq `lourd.pdf` traduits, leurs rendus effacés, puis quatre téléchargements simultanés par document. Un seul rendu par document est attendu.
-- S7 : PPTX et DOCX traduits et ouverts, puis rouverts après une mise à jour simulée du moteur PDF (rendus renommés). La mémoire mesurée sert à vérifier le facteur Office ×4 du budget de lecture.
+- S7 : PPTX et DOCX traduits et ouverts, puis rouverts après une mise à jour simulée des moteurs PPTX et DOCX (rendus renommés ; depuis M3, une mise à jour du moteur PDF ne touche plus ces aperçus). La mémoire mesurée sert à vérifier le facteur Office ×4 du budget de lecture.
 
 Les fichiers produits (jetons, gros PDF, résultats) ne sont pas versionnés.
