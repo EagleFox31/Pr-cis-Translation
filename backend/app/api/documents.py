@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
 from app.rate_limit import limite
-from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, usage
+from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, une_fois, usage
 from app.services.beta_meter import BetaCost
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
@@ -580,8 +580,16 @@ async def download_document(
             except OSError:
                 data = None
     if data is None:
-        async with memoire.rendus.place_async():
-            data = await run_in_threadpool(_build)
+        async def _rendre() -> bytes:
+            async with memoire.rendus.place_async():
+                return await run_in_threadpool(_build)
+        # Demandes identiques simultanées (double clic, deux onglets) : un seul
+        # rendu, partagé. La date de la traduction entre dans la clé : une
+        # traduction modifiée entre-temps ne reprend pas l'ancien rendu.
+        cle = (trad, render_cache.mtime_de(trad), ext,
+               bool(retirer and livrables is None and ext == "docx"),
+               frozenset(livrables) if livrables is not None else None)
+        data = await une_fois.telechargements.executer(cle, _rendre)
     if retirer and livrables is None and ext == "docx":
         data = await run_in_threadpool(_sans_pages_retirees, data, trad, retirer)
         ext = "pdf"
