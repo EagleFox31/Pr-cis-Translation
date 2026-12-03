@@ -91,8 +91,8 @@ class FluxSseNonBloquant(unittest.TestCase):
             tache_pouls = asyncio.create_task(pouls())
             tache_flux = asyncio.create_task(lecteur())
             await asyncio.sleep(1.0)              # file vide, job en cours
-            jobs.get(job_id)["q"].put({"type": "progress", "pct": 50})
-            jobs.get(job_id)["q"].put({"type": "done", "filename": "x.pdf"})
+            jobs.get(job_id)["evenements"].ajouter({"type": "progress", "pct": 50})
+            jobs.get(job_id)["evenements"].ajouter({"type": "done", "filename": "x.pdf"})
             recu = await asyncio.wait_for(tache_flux, 3)
             fini.set()
             await tache_pouls

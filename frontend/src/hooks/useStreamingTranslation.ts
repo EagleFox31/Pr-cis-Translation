@@ -364,18 +364,22 @@ export function useStreamingTranslation(deviceSignals = true) {
           onAccepted?.();
 
           // Une coupure du flux (veille, réseau, jeton expiré) n'arrête PAS le
-          // travail côté serveur : les événements restent dans sa file. On se
-          // reconnecte donc avant de conclure à l'échec — sinon l'indicateur
+          // travail côté serveur : les événements restent dans son journal. On
+          // se reconnecte donc avant de conclure à l'échec — sinon l'indicateur
           // disparaissait et l'aperçu se figeait sur une traduction en cours.
           let tentatives = 0;
           let fini = false;          // done/error reçu : plus de reconnexion
+          // Numéro du dernier événement reçu : la reconnexion demande la suite
+          // (`depuis`), sans rejouer les pages déjà traitées.
+          let dernierRecu = 0;
 
           const ouvrir = () => {
             // Le JWT passe en query : EventSource ne porte pas de header, et le
-            // backend n'accepte plus un flux anonyme (la file d'événements est à
-            // consommateur unique — un tiers la viderait).
+            // backend n'accepte pas un flux anonyme (il dévoilerait le nom du
+            // fichier et l'avancement d'autrui).
             const es = new EventSource(
-              `${API_BASE}/api/translate/events/${job_id}?token=${encodeURIComponent(accessToken() ?? '')}`,
+              `${API_BASE}/api/translate/events/${job_id}?token=${encodeURIComponent(accessToken() ?? '')}`
+              + `&depuis=${dernierRecu}`,
             );
             esRef.current = es;
             // Reconnecté : rattraper l'aperçu produit pendant la coupure.
@@ -384,6 +388,8 @@ export function useStreamingTranslation(deviceSignals = true) {
             es.onmessage = async (e) => {
               if (!e.data || e.data.startsWith(':')) return;
               tentatives = 0;
+              const numero = Number(e.lastEventId);
+              if (numero > dernierRecu) dernierRecu = numero;
               let msg: Record<string, unknown>;
               try { msg = JSON.parse(e.data); } catch { return; }
               const type = msg.type as string;

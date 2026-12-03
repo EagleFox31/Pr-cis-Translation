@@ -296,6 +296,7 @@
     "ext_text": "Text",
     "close": "Close",
     "load_error": "Could not load your documents.",
+    "service_busy": "The service is very busy right now. Progress updates a little less often.",
     "retranslate": "Translate again"
   },
   "pricing": {

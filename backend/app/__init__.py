@@ -21,6 +21,7 @@ d'appeler un service depuis un script, sans rien entraîner derrière.
 """
 from __future__ import annotations
 
+import re as _re
 import threading
 from contextlib import asynccontextmanager
 
@@ -130,6 +131,17 @@ class RendreLectures:
                 rendre()
 
 
+_RELECTURES_DE_SUIVI = _re.compile(
+    r"/health|/api/documents|/api/documents/[^/]+/(?:preview|pages-illisibles)")
+
+
+def est_relecture_de_suivi(chemin: str) -> bool:
+    """Chemin relu en boucle par un onglet ouvert : la liste de la
+    bibliothèque, l'aperçu rouvert pendant sa traduction, les pages
+    illisibles, et la sonde de santé."""
+    return _RELECTURES_DE_SUIVI.fullmatch(chemin) is not None
+
+
 def create_app() -> FastAPI:
     """Construit et câble l'application."""
     # AVANT tout le reste : un service qui démarre avec un secret public est
@@ -183,9 +195,23 @@ def create_app() -> FastAPI:
     @application.middleware("http")
     async def log_requests(request: Request, call_next):
         ip = request.client.host if request.client else "unknown"
-        logger.info(f"Incoming request from IP: {ip} | Method: {request.method} "
-                    f"| Path: {request.url.path}")
-        response = await call_next(request)
+        entree = (f"Incoming request from IP: {ip} | Method: {request.method} "
+                  f"| Path: {request.url.path}")
+        # Relectures de suivi (lot 5, M7) : une par onglet toutes les 3-4 s.
+        # Réussies, elles noieraient le journal ; refusées, elles s'écrivent.
+        suivi = request.method == "GET" and est_relecture_de_suivi(request.url.path)
+        if not suivi:
+            logger.info(entree)
+        try:
+            response = await call_next(request)
+        except Exception:
+            if suivi:
+                logger.info(entree)        # la trace d'une erreur garde son entrée
+            raise
+        if suivi and response.status_code < 400:
+            return response
+        if suivi:
+            logger.info(entree)
         logger.info(f"Response status for IP {ip}: {response.status_code}")
         return response
 

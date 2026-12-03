@@ -296,6 +296,7 @@
     "ext_text": "Texte",
     "close": "Fermer",
     "load_error": "Impossible de charger vos documents.",
+    "service_busy": "Le service est très sollicité en ce moment. Le suivi se met à jour un peu moins souvent.",
     "retranslate": "Traduire à nouveau"
   },
   "pricing": {

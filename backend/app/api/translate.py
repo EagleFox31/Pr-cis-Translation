@@ -13,7 +13,6 @@ import contextvars
 import functools
 import json
 import os
-import queue
 import threading
 import secrets
 import time
@@ -1172,7 +1171,7 @@ async def translate_endpoint(
 
 
 @router.get("/api/translate/events/{job_id}")
-async def translation_events(job_id: str, token: str = ""):
+async def translation_events(job_id: str, token: str = "", depuis: int = 0):
     """SSE endpoint : émet les events de progression jusqu'à done/error/stopped.
 
     EventSource (navigateur) ne supporte pas les headers custom : le JWT passe
@@ -1183,6 +1182,10 @@ async def translation_events(job_id: str, token: str = ""):
     client légitime. On répond 404 (pas 403) pour ne pas révéler l'existence
     du job. Le middleware ne journalise que le path, jamais la query : le
     token ne fuit pas dans les logs.
+
+    Chaque événement porte son numéro (`id:`). Une reconnexion passe le
+    dernier reçu en `?depuis=` et ne reçoit que la suite : rien n'est rejoué,
+    rien n'est perdu. Plusieurs connexions au même job lisent chacune tout.
     """
     try:
         payload = verify_access_token(token)
@@ -1195,21 +1198,24 @@ async def translation_events(job_id: str, token: str = ""):
         raise HTTPException(status_code=404, detail="Job introuvable.")
 
     async def event_stream():
-        q: queue.Queue = job["q"]
+        journal = job["evenements"]
+        curseur = max(0, depuis)
         dernier_signe = time.monotonic()
         while True:
             try:
-                # Lecture NON bloquante : un `get(timeout=...)` ferait attendre
-                # la boucle asyncio elle-même, donc tout le serveur, à chaque
-                # tour et pour chaque flux ouvert. La pause se fait par
-                # `asyncio.sleep`, qui rend la main aux autres requêtes.
-                try:
-                    msg = q.get_nowait()
-                except queue.Empty:
-                    # Le client se RECONNECTE après une coupure : si le flux
-                    # coupé avait déjà consommé l'événement final, la file est
-                    # vide pour toujours. On le reconstitue depuis l'état du job.
-                    etat = job.get("state")
+                # Lecture NON bloquante : la pause se fait par `asyncio.sleep`,
+                # qui rend la main aux autres requêtes. Rien n'est retiré du
+                # journal : les autres connexions du job lisent la même chose.
+                # L'état est lu AVANT le journal : `done`, `error` et `arreter`
+                # posent l'état puis ajoutent l'événement final. Un état final
+                # lu ici garantit donc que tout ce qui le précède est déjà dans
+                # le journal lu juste après ; aucune page n'est sautée.
+                etat = job.get("state")
+                nouveaux = journal.depuis(curseur)
+                if not nouveaux:
+                    # Le client se RECONNECTE après la fin : l'événement final
+                    # est déjà derrière son curseur. On le reconstitue depuis
+                    # l'état du job.
                     if etat in ("done", "error", *STATUTS_ARRET):
                         fin = ({"type": "done", "filename": job.get("result_filename")}
                                if etat == "done" else
@@ -1228,10 +1234,15 @@ async def translation_events(job_id: str, token: str = ""):
                     continue
 
                 dernier_signe = time.monotonic()
-                data = json.dumps(msg, ensure_ascii=False)
-                yield f"data: {data}\n\n"
-
-                if msg.get("type") in ("done", "error", "stopped"):
+                final = False
+                for numero, msg in nouveaux:
+                    curseur = numero
+                    data = json.dumps(msg, ensure_ascii=False)
+                    yield f"id: {numero}\ndata: {data}\n\n"
+                    if msg.get("type") in ("done", "error", "stopped"):
+                        final = True
+                        break
+                if final:
                     break
             except asyncio.CancelledError:
                 break
