@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import { authHeader } from '../services/api';
-import { postAvecFichier, reessayerSiSature } from '../services/depot';
+import { depotDe, postAvecFichier, reessayerSiSature } from '../services/depot';
 import i18n from '../i18n';
 import { messageServeur } from '../lib/erreurServeur';
+import { ApercuPages, SourcePages, type FicheOriginal } from '../lib/apercuPages';
 
 // Pas de valeur de repli : une clé écrite ici part dans le dépôt, et le repli
 // rendait l'oubli de `VITE_API_KEY` invisible — tout marchait avec la clé
@@ -29,6 +30,17 @@ async function convertToPdf(data: Blob, ext: string, signal: AbortSignal): Promi
     throw new Error(messageServeur(err, 'Conversion PDF pour l\u2019aperçu échouée'));
   }
   return res.blob();
+}
+
+const enTetes = (): Record<string, string> => ({ 'X-API-Key': API_KEY, ...authHeader() });
+
+/** Présentation déjà déposée : son original se lit page par page, par son
+ *  identifiant de dépôt. Le serveur dit lui-même si elle est assez longue. */
+function sourceDuDepot(source: Blob, ext: string): { urlFiche: string; urlPage: (n: number) => string } | null {
+  const id = ext === 'pptx' ? depotDe(source) : undefined;
+  if (!id) return null;
+  const q = `?upload_id=${encodeURIComponent(id)}`;
+  return { urlFiche: `/api/preview/pages${q}`, urlPage: (n) => `/api/preview/pages/${n}${q}` };
 }
 
 interface PdfPreviewState {
@@ -85,6 +97,67 @@ export function usePdfPreview(
       return;
     }
 
+    // Longue présentation : l'original arrive page par page, la première
+    // en quelques secondes au lieu d'attendre la conversion entière.
+    const parPages = source instanceof SourcePages ? source : sourceDuDepot(source, ext);
+    if (parPages) {
+      sourceCacheRef.current = null;
+      setSourceLoading(true);
+      setError(null);
+      let apercu: ApercuPages | null = null;
+      let minuterie: ReturnType<typeof setTimeout> | undefined;
+      let echecs = 0;
+      // Document remplacé ou écran quitté : la conversion et ses relances
+      // s'arrêtent (même règle que le chemin non découpé ci-dessous).
+      const ctrl = new AbortController();
+      const montrer = (pdf: Blob) => { setSourcePdf(pdf); setSourceLoading(false); };
+      const signaler = (err: unknown) => {
+        if (!active) return;
+        setSourcePdf(null);
+        setSourceLoading(false);
+        setError(err instanceof Error ? err.message : 'Erreur de conversion source');
+      };
+      // Le PDF entier : document non découpé, conversion en échec ou fiche
+      // illisible avant la première page.
+      const entier = () => {
+        const repli = source instanceof SourcePages ? source.repli() : convertToPdf(source, ext, ctrl.signal);
+        return repli.then((pdf) => {
+          if (!active) return;
+          if (!pdf) throw new Error('Original introuvable');
+          montrer(pdf);
+        });
+      };
+      const sonder = async (): Promise<void> => {
+        const res = await fetch(API_BASE + parPages.urlFiche, { headers: enTetes(), cache: 'no-store', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`Fiche : ${res.status}`);
+        const fiche: FicheOriginal = await res.json();
+        if (!active) return;
+        echecs = 0;
+        if (fiche.entier || fiche.echec) return entier();
+        apercu = apercu ? apercu.avec(fiche) : new ApercuPages(
+          'original', fiche, (n) => API_BASE + parPages.urlPage(n), enTetes,
+        );
+        montrer(apercu);
+        if (fiche.pretes.length < fiche.total) minuterie = setTimeout(relancer, 2000);
+      };
+      // Fiche illisible : avant la première page, le PDF entier ; ensuite,
+      // nouvel essai (les pages déjà affichées restent).
+      const relancer = () => {
+        sonder().catch((err) => {
+          if (!active) return;
+          if (!apercu) { entier().catch(signaler); return; }
+          if (++echecs < 5) minuterie = setTimeout(relancer, 2000);
+        });
+      };
+      relancer();
+      return () => {
+        active = false;
+        ctrl.abort();
+        clearTimeout(minuterie);
+        (apercu as ApercuPages | null)?.detruire();
+      };
+    }
+
     // PDF natif : aucun appel réseau.
     if (ext === 'pdf') {
       setSourcePdf(source);
@@ -132,8 +205,8 @@ export function usePdfPreview(
       return;
     }
 
-    // PDF natif : pas de conversion.
-    if (tgtExt === 'pdf') {
+    // PDF natif ou aperçu servi page par page : pas de conversion.
+    if (tgtExt === 'pdf' || translated instanceof ApercuPages) {
       setTranslatedPdf(translated);
       return;
     }

@@ -36,6 +36,7 @@ import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
 import { texteAvis } from '../lib/avis';
+import { SourcePages } from '../lib/apercuPages';
 import { useOngletVisible } from '../hooks/useSondage';
 import { ATTENTE_MAX_MS, prochainDelai } from '../services/sondage';
 
@@ -306,15 +307,23 @@ export default function Home() {
       stream
         .start(file, targetLang, pages, debug, precise, onAccepted, coverOnly, beta, resumeOf, images, nbPages)
         .then((result) => {
-          setTranslatedBlob(result.blob);
+          // Aperçu : hors PDF, le flux garde l'aperçu PDF complet du serveur
+          // (`partialBlob`) ; y substituer le fichier final forçait une
+          // reconversion entière. Le téléchargement lit `stream.result`.
+          const finalPdf = result.filename.toLowerCase().endsWith('.pdf');
+          setTranslatedBlob(finalPdf || !result.apercu ? result.blob : null);
           setTranslatedIsPdf(false);   // le RÉSULTAT est au format d'origine
           setTranslatedFilename(result.filename);
           const ext = result.filename.split('.').pop()?.toLowerCase() ?? 'pdf';
-          saveDocument(result.blob, result.filename, {
-            originalName: file.name,
-            targetLang,
-            ext,
-          });
+          // Visiteur : la bibliothèque locale garde le fichier lui-même ; un
+          // aperçu par pages (0 octet, essai) n'est pas un fichier à garder.
+          if (user || result.blob.size > 0) {
+            saveDocument(result.blob, result.filename, {
+              originalName: file.name,
+              targetLang,
+              ext,
+            });
+          }
           // Le serveur a déjà appliqué le budget choisi (Bêta, forfait ou
           // pages achetées) : le nom du forfait ne décrit pas cette livraison.
           // Aperçu ouvert : la barre d'outils dit déjà « Traduction terminée ».
@@ -327,7 +336,7 @@ export default function Home() {
           refresh();
         });
     },
-    [stream, saveDocument, refresh, t],
+    [stream, saveDocument, refresh, t, user],
   );
 
   // ---- Library preview ----
@@ -383,7 +392,10 @@ export default function Home() {
       setSourceIsPdf(true);
       setSourceEnAttente(true);
       req.source.then((src) => {
-        if (fresh() && src) {
+        if (fresh() && src instanceof SourcePages) {
+          // Longue présentation : lue page par page par le lecteur.
+          setSelectedFile(new SourcePages(req.filename, src.chemin, src.requete, src.repli));
+        } else if (fresh() && src) {
           setSelectedFile(new File([src], req.filename, { type: 'application/pdf' }));
         } else if (fresh()) {
           setSourceManquante(true);
@@ -485,7 +497,7 @@ export default function Home() {
       handleLibraryPreview({
         docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
         enCours: doc.status === 'translating',
-        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true),
+        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true, doc.ext),
       });
     }
   }, [demande, documents, bibliothequeChargee, navigate, location.pathname, handleRetry, handleLibraryPreview, getOriginalBlob, t]);
@@ -776,7 +788,10 @@ export default function Home() {
     // le blob local contiendrait les pages voilées.
     if (isTrialMode) { versTarifs(); return; }
     const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
-    const blob = frais ?? stream.result?.blob ?? translatedBlob;
+    // Aperçu par pages (0 octet) : ce n'est pas un fichier téléchargeable.
+    const blob = [frais, stream.result?.blob, translatedBlob].find((b) => b && b.size > 0);
+    // Résultat refusé (402) : seul l'aperçu existe, le fichier s'achète.
+    if (!blob && stream.result) { versTarifs(); return; }
     if (blob && translatedFilename) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

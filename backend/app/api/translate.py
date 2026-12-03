@@ -19,7 +19,7 @@ import time
 from typing import Literal
 
 from fastapi import (APIRouter, Depends, File, Form, Header, HTTPException,
-                     Request, UploadFile)
+                     Query, Request, UploadFile)
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
@@ -38,6 +38,7 @@ from app.models import (Document, User, get_plan_page_limit,
 from app.config import (LIMITE_APERCU_PDF, LIMITE_ENVOI, LIMITE_SUIVI,
                         LIMITE_TRADUCTION)
 from app.rate_limit import limite, verify_api_key
+from app.services.reponse_page import reponse_page_pdf
 from app.services.documents import acces_archive, FORMATS_LIBRES
 from app.services.documents import (build_job_paths, cap_pages_for_plan,
                                     count_pages, LectureDisque,
@@ -362,7 +363,7 @@ async def _fichier_recu(file: "UploadFile | None", upload_id: str,
     if upload_id:
         trouve = await run_in_threadpool(depots.lire, upload_id, user.id)
         if trouve is None:
-            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+            raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
         return trouve
     if file is None or not hasattr(file, "read"):
         raise HTTPException(status_code=400, detail="Aucun fichier reçu.")
@@ -408,6 +409,70 @@ async def preview_pdf_endpoint(
         raise HTTPException(status_code=500, detail="La conversion du PDF a échoué. Vérifiez que le fichier est un PDF valide et non corrompu.")
 
     return Response(content=pdf_bytes, media_type="application/pdf")
+
+
+# Le lecteur sonde la fiche toutes les 2 s et demande chaque page : le dépôt
+# n'est relu et haché qu'une fois (empreinte gardée par chemin, date et
+# taille, format du deck par empreinte), le contenu d'un dépôt ne change pas.
+
+async def _depot_pptx(upload_id: str, user: "User") -> str | None:
+    """Chemin du dépôt s'il est servi page par page (PPTX), None sinon.
+    410 si le dépôt a expiré ou appartient à un autre compte."""
+    trouve = await run_in_threadpool(depots.fichier, upload_id, user.id)
+    if trouve is None:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    nom, chemin = trouve
+    ext = nom.split(".")[-1].lower() if "." in nom else ""
+    try:
+        trop_gros = os.path.getsize(chemin) > MAX_FILE_SIZE
+    except OSError:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    return chemin if ext == "pptx" and not trop_gros else None
+
+
+_DEPOT_PERDU = "Fichier déposé introuvable ou expiré."
+
+
+def _fiche_du_depot(chemin: str) -> dict:
+    from app.services.office import fiche_du_chemin
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # purgé entre la vérification et la lecture
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    return fiche if fiche is not None else {"entier": True}
+
+
+@router.get("/api/preview/pages")
+async def preview_pages_fiche(upload_id: str = Query(...),
+                              x_api_key: str = Header(None),
+                              current_user: "User" = Depends(require_auth)):
+    """Fiche de l'aperçu d'un fichier déposé, servi page par page (gros PPTX),
+    comme `/api/documents/{id}/original/pages`. `{"entier": true}` : le client
+    convertit d'un bloc par `/api/preview/pdf`. 410 : dépôt expiré."""
+    verify_api_key(x_api_key)
+    chemin = await _depot_pptx(upload_id, current_user)
+    fiche = {"entier": True} if chemin is None else await run_in_threadpool(_fiche_du_depot, chemin)
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/preview/pages/{n}")
+async def preview_page(n: int, request: Request, upload_id: str = Query(...),
+                       x_api_key: str = Header(None),
+                       current_user: "User" = Depends(require_auth)):
+    """PDF d'une page d'un fichier déposé, 404 tant qu'elle n'est pas prête."""
+    from app.services.office import empreinte_fichier, page_original
+    verify_api_key(x_api_key)
+    chemin = await _depot_pptx(upload_id, current_user)
+    if chemin is None:
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return await reponse_page_pdf(request, data)
 
 
 async def _save_document_for_user(user: "User | None", db: "AsyncSession",
@@ -1309,6 +1374,23 @@ async def _droit_au_clair(job: dict, user: "User", db: AsyncSession) -> bool:
     return doc.user_id == user.id and _may_read_clear(user, doc)
 
 
+async def _filigrane_du_job(job: dict, user: "User",
+                            db: AsyncSession) -> tuple[bool, set | None]:
+    """Ce job doit-il être servi filigrané, et pour quelles pages ?
+
+    `cibles` : numéros 1-basés des pages à filigraner ; None = toutes. Même
+    règle pour `/partial` et les pages de l'aperçu page à page.
+    Liste d'AUTORISATION, pas de refus : un plan inconnu (valeur corrompue,
+    plan retiré du barème) est traité comme non payant. Document couvert avec
+    des pages libres : seules celles-ci sont filigranées."""
+    from app.api.documents import pages_filigranees
+    doc_id = job.get("document_id")
+    doc = await db.get(Document, doc_id) if doc_id else None
+    if doc is None or doc.user_id != user.id:
+        return not is_paid_plan(user.plan), job.get("pages")
+    return pages_filigranees(user, doc, job.get("pages"))
+
+
 @router.get("/api/translate/partial/{job_id}")
 @limite(LIMITE_SUIVI)
 async def translation_partial(job_id: str, x_api_key: str = Header(None),
@@ -1324,7 +1406,16 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     # Word : traduit d'un bloc, sans partiel au fil de l'eau. Une fois fini,
     # l'aperçu est la conversion PDF du résultat (filigranée plus bas).
     resultat = job.get("result_path") or ""
-    if ((not path or not os.path.exists(path)) and job.get("state") == "done"
+    if job.get("apercu_pages") and path:
+        # Aperçu page à page : le partiel entier n'existe pas sur disque, il
+        # est assemblé ici depuis les pages (gardé tant qu'aucune n'a changé).
+        # Liste relevée AVANT l'assemblage : jamais en avance sur lui.
+        pages_pretes = list(job.get("partial_pages") or [])
+        from app.services.progressive_preview import partiel_du_job
+        data = await run_in_threadpool(partiel_du_job, job, pages_pretes)
+        if data is None:
+            raise HTTPException(status_code=202, detail="Aucune page prête pour l'instant.")
+    elif ((not path or not os.path.exists(path)) and job.get("state") == "done"
             and resultat.lower().endswith(".docx") and os.path.exists(resultat)):
         from app.api.documents import _lire
         word = await run_in_threadpool(_lire, resultat)
@@ -1353,13 +1444,7 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     # plan retiré du barème) est traité comme non payant. `== FREE_PLAN`
     # donnait l'inverse : tout ce qui n'était pas littéralement "free" passait.
     # Document couvert avec des pages libres : seules celles-ci sont filigranées.
-    from app.api.documents import pages_filigranees
-    doc_id = job.get("document_id")
-    doc = await db.get(Document, doc_id) if doc_id else None
-    if doc is None or doc.user_id != current_user.id:
-        filigrane, cibles = not is_paid_plan(current_user.plan), job.get("pages")
-    else:
-        filigrane, cibles = pages_filigranees(current_user, doc, job.get("pages"))
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
     if filigrane:
         # Place prise avant le thread : l'attente n'en occupe aucun.
         async with memoire.rasterisation.place_async():
@@ -1372,6 +1457,110 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
         # plus à les déduire des événements, qui peuvent se perdre.
         headers["X-Pages-Pretes"] = ",".join(map(str, pages_pretes))
     return Response(content=data, media_type="application/pdf", headers=headers)
+
+
+def _dossier_pages(job: dict) -> str:
+    """Dossier des pages rendues d'un aperçu page à page (convention de
+    `ApercuParPage` : `<partiel>.pages/{n}.pdf`). 404 si le job n'en a pas."""
+    path = job.get("partial_path")
+    if not job.get("apercu_pages") or not path:
+        raise HTTPException(status_code=404, detail="Aucun aperçu page à page.")
+    return path + ".pages"
+
+
+def _page_filigranee(pages_pretes: list[int], filigrane: bool,
+                     cibles) -> list[int]:
+    """Parmi les pages prêtes, celles qui seront servies filigranées."""
+    if not filigrane:
+        return []
+    if cibles is None:
+        return list(pages_pretes)
+    voulues = {int(p) for p in cibles}
+    return [n for n in pages_pretes if n in voulues]
+
+
+@router.get("/api/translate/partial/{job_id}/pages")
+async def translation_partial_pages(job_id: str, x_api_key: str = Header(None),
+                                    current_user: "User" = Depends(require_auth),
+                                    db: AsyncSession = Depends(get_db)):
+    """Fiche de l'aperçu page à page : nombre de pages, format (points PDF),
+    pages prêtes et, parmi elles, celles servies filigranées."""
+    verify_api_key(x_api_key)
+    job = _job_of(job_id, current_user)
+    dossier = _dossier_pages(job)
+    fiche = job["apercu_pages"]
+    # Lue une seule fois : la liste peut grandir pendant la requête.
+    pretes = sorted(job.get("partial_pages") or [])
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
+    largeur, hauteur = fiche["taille"]
+    versions = await run_in_threadpool(_versions_pages, dossier, pretes)
+    # Une page sans fichier n'est pas servie : l'annoncer prête ferait
+    # échouer son affichage.
+    pretes = [n for n in pretes if str(n) in versions]
+    corps = {"total": fiche["total"], "largeur": largeur, "hauteur": hauteur,
+             "pretes": pretes, "versions": versions,
+             "filigranees": _page_filigranee(pretes, filigrane, cibles)}
+    if fiche.get("tailles"):
+        # Pages de formats différents (PDF) : celui de chaque page.
+        corps["tailles"] = fiche["tailles"]
+    return JSONResponse(corps, headers={"Cache-Control": "no-store"})
+
+
+def _versions_pages(dossier: str, pretes: list[int]) -> dict[str, int]:
+    """Version de chaque page prête = date de dernière écriture de son fichier
+    (ns) : une page refaite après coup (passe de cohérence) change de version,
+    le client sait qu'il doit la recharger. Une page dont le fichier a disparu
+    est ignorée. Bloquant : à appeler via `run_in_threadpool`."""
+    versions = {}
+    for n in pretes:
+        try:
+            versions[str(n)] = os.stat(os.path.join(dossier, f"{n}.pdf")).st_mtime_ns
+        except OSError:
+            continue
+    return versions
+
+
+def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
+    """Octets de la page à servir ; None si elle n'existe pas. Filigranée : on
+    sert `{n}.wm.pdf`, rastérisé au besoin (absent, ou plus ancien que la page).
+    Bloquant : à appeler via `run_in_threadpool`."""
+    from app.services.progressive_preview import ecrire_atomiquement
+    if not os.path.isfile(chemin):
+        return None
+    if not filigrane:
+        with open(chemin, "rb") as f:
+            return f.read()
+    filigranee = chemin[:-len(".pdf")] + ".wm.pdf"
+    # À date égale, on refait : la page a pu être réécrite dans la même
+    # unité de temps que son filigrane.
+    if (not os.path.isfile(filigranee)
+            or os.stat(filigranee).st_mtime_ns <= os.stat(chemin).st_mtime_ns):
+        with open(chemin, "rb") as f:
+            brut = f.read()
+        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None))
+    with open(filigranee, "rb") as f:
+        return f.read()
+
+
+@router.get("/api/translate/partial/{job_id}/pages/{n}")
+async def translation_partial_page(job_id: str, n: int, request: Request,
+                                   x_api_key: str = Header(None),
+                                   current_user: "User" = Depends(require_auth),
+                                   db: AsyncSession = Depends(get_db)):
+    """PDF d'UNE page déjà rendue d'un aperçu page à page. Plan d'essai : jamais
+    le clair, la page est rastérisée et filigranée (comme `/partial`)."""
+    verify_api_key(x_api_key)
+    job = _job_of(job_id, current_user)
+    dossier = _dossier_pages(job)
+    if n not in (job.get("partial_pages") or []):
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
+    a_filigraner = n in _page_filigranee([n], filigrane, cibles)
+    data = await run_in_threadpool(
+        _lire_page_servie, os.path.join(dossier, f"{n}.pdf"), a_filigraner)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    return await reponse_page_pdf(request, data)
 
 
 @router.get("/api/translate/result/{job_id}")

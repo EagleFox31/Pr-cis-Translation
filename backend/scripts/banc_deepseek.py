@@ -30,7 +30,7 @@ import app.config  # noqa: E402,F401  (charge backend/.env)
 from engines import runtags, translation_ai  # noqa: E402
 from engines.pdf import tagging  # noqa: E402
 from engines.pdf.engine import PDFObjectEngine  # noqa: E402
-from engines.pdf.translate import (matiere_fiche_pdf,  # noqa: E402
+from engines.pdf.translate import (matiere_fiche_pdf, texte_integral_pdf,  # noqa: E402
                                    translate_extraction)
 import fitz  # noqa: E402
 
@@ -136,7 +136,8 @@ def main():
             with fitz.open(str(chemin)) as doc:
                 fiche = translation_ai.TranslatorAI().fiche_document(
                     *matiere_fiche_pdf(doc), langue,
-                    progress_callback=journal.append)
+                    progress_callback=journal.append,
+                    textes_complets=texte_integral_pdf(doc))
             translate_extraction(data, target_lang=langue, progress=journal.append,
                                  fiche=fiche)
             lignes = []

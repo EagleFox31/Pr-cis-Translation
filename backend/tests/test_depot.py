@@ -67,6 +67,13 @@ def main():
             assert r.json()["taille"] == len(PDF)
             assert os.path.isdir(os.path.join(dossier, depot_id))
 
+            # Localiser sans lire : propriétaire seulement, avant expiration.
+            nom, chemin = depots.fichier(depot_id, 101)
+            assert nom == "rapport.pdf" and os.path.isfile(chemin)
+            assert depots.fichier(depot_id, 202) is None
+            with patch.object(depots, "CONSERVATION_S", -1):
+                assert depots.fichier(depot_id, 101) is None
+
             # Un PDF n'a pas de conversion préparée ; un PowerPoint, si.
             assert not prep.called
             r = client.post("/api/upload?nom=slides.pptx", content=PPTX,

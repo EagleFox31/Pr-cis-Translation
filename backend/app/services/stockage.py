@@ -134,7 +134,9 @@ def balayer_magasin(references: set[str], versions: dict[str, str],
             for f in sorted(fichiers, key=lambda n: not _TRADUCTION.match(n)):
                 chemin = os.path.join(dossier, f)
                 cle = os.path.normcase(os.path.realpath(chemin))
-                if _SORTIE_JOB.match(f):
+                if (_SORTIE_JOB.match(f) or (
+                        os.path.basename(dossier).endswith(".pages")
+                        and _SORTIE_JOB.match(os.path.basename(dossier)[:-6]))):
                     _effacer(chemin, compte, "sorties_job")
                 elif m := _TABLE_IMAGES.match(f):
                     if not os.path.isfile(os.path.join(dossier, m["trad"])):
@@ -218,18 +220,36 @@ def _elaguer_dossiers_vides(racine: str) -> None:
 
 
 def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
-                    dossier: str = PREVIEW_CACHE_DIR) -> int:
+                    dossier: str = PREVIEW_CACHE_DIR,
+                    orphelins_apres: float = 3600.0) -> int:
     """Borne un dossier de cache : efface les fichiers les moins récemment servis.
 
     Sert aux aperçus Office (`_previews`, conversions LibreOffice) et aux pages
     filigranées (`_filigranes`). Un fichier effacé se refait à la prochaine
     demande : on perd du temps, jamais de donnée. Renvoie le nombre de fichiers
     effacés.
+
+    `<empreinte>.pdf` a pour compagnon `<empreinte>.pages/` (l'original servi
+    page par page) : compté et effacé avec lui. Un dossier de pages sans PDF
+    (conversion abandonnée) est effacé au bout de `orphelins_apres` secondes ;
+    plus tôt, sa conversion peut encore être en cours.
     """
+    import shutil
+    import time
     try:
         noms = os.listdir(dossier)
     except OSError:
         return 0
+
+    def taille_dossier(d: str) -> int:
+        total = 0
+        for n in os.listdir(d):
+            try:
+                total += os.stat(os.path.join(d, n)).st_size
+            except OSError:
+                pass
+        return total
+
     fichiers = []
     for n in noms:
         p = os.path.join(dossier, n)
@@ -238,10 +258,23 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
         except OSError:
             continue
         if os.path.isfile(p):
-            fichiers.append((st.st_mtime, st.st_size, p))
-    total = sum(t for _, t, _ in fichiers)
+            taille = st.st_size
+            compagnon = os.path.splitext(p)[0] + ".pages" if n.endswith(".pdf") else None
+            if compagnon and os.path.isdir(compagnon):
+                try:
+                    taille += taille_dossier(compagnon)
+                except OSError:
+                    pass
+            else:
+                compagnon = None
+            fichiers.append((st.st_mtime, taille, p, compagnon))
+        elif n.endswith(".pages") and os.path.isdir(p):
+            if (not os.path.isfile(p[:-len(".pages")] + ".pdf")
+                    and time.time() - st.st_mtime > orphelins_apres):
+                shutil.rmtree(p, ignore_errors=True)
+    total = sum(t for _, t, _, _ in fichiers)
     efface = 0
-    for _, taille, p in sorted(fichiers):    # plus ancien d'abord
+    for _, taille, p, compagnon in sorted(fichiers):    # plus ancien d'abord
         if total <= max_octets:
             break
         try:
@@ -249,7 +282,9 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
             total -= taille
             efface += 1
         except OSError:
-            pass
+            continue
+        if compagnon:
+            shutil.rmtree(compagnon, ignore_errors=True)
     return efface
 
 

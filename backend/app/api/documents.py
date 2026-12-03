@@ -23,6 +23,7 @@ from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
 from app.rate_limit import limite
 from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, une_fois, usage
 from app.services.beta_meter import BetaCost
+from app.services.reponse_page import reponse_page_pdf
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
 from app.services.documents import copie_du_document as _copie_du_document, copie_prevue as _copie_prevue
@@ -32,6 +33,7 @@ from app.services.documents import (chemin_traduction_du_document, pages_libres_
                                     traduction_partielle_du_document)
 from app.services.jobs import STATUTS_ARRET, STATUTS_REPRENABLES, jobs
 from app.services.office import convert_to_pdf_bytes, tour_conversion
+from app.services.progressive_preview import partiel_du_job
 from app.services.documents import FORMATS_LIBRES
 from app.services.translation_runner import render_translation_bytes
 from app.core.database import get_db
@@ -715,6 +717,64 @@ async def original_document(
     return Response(content=data, media_type=media)
 
 
+# ── GET /documents/{id}/original/pages ────────────────────────────────────────
+
+async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[str, str]:
+    """(chemin, extension) du fichier source, mêmes contrôles que /original."""
+    doc = await db.get(Document, doc_id)
+    if doc is None or doc.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    _exiger_acces(user, doc)
+    if not doc.original_path or not os.path.isfile(doc.original_path):
+        raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
+    return doc.original_path, os.path.splitext(doc.original_name)[1].lstrip(".").lower()
+
+
+def _fiche_du_fichier(chemin: str, ext: str) -> dict:
+    """Le fichier n'est relu qu'à la première fiche ou pour lancer la
+    conversion : l'empreinte est gardée par (chemin, date, taille), le
+    format du deck par empreinte."""
+    from app.services.office import fiche_du_chemin
+    if ext != "pptx":
+        return {"entier": True}
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # effacé entre la vérification et la lecture
+        raise HTTPException(status_code=404, detail="Original introuvable.")
+    return fiche if fiche is not None else {"entier": True}
+
+
+@router.get("/{doc_id}/original/pages")
+async def original_pages(doc_id: str, user: User = Depends(require_auth),
+                         db: AsyncSession = Depends(get_db)):
+    """Fiche de l'original servi page par page (gros PPTX) : un premier paquet
+    de diapositives s'affiche en ~10 s au lieu d'attendre toute la conversion
+    (40 à 110 s). Lance la conversion en arrière-plan. `{"entier": true}` :
+    document servi d'un bloc par `/original?as=pdf`."""
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    fiche = await run_in_threadpool(_fiche_du_fichier, chemin, ext)
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/{doc_id}/original/pages/{n}")
+async def original_page(doc_id: str, n: int, request: Request,
+                        user: User = Depends(require_auth),
+                        db: AsyncSession = Depends(get_db)):
+    """PDF d'une page de l'original, 404 tant qu'elle n'est pas convertie."""
+    from app.services.office import empreinte_fichier, page_original
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    if ext != "pptx":
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=404, detail="Original introuvable.")
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return await reponse_page_pdf(request, data)
+
+
 # ── GET /documents/{id}/preview ──────────────────────────────────────────────
 
 def _entetes_pages(job: dict | None, doc_id: str) -> dict[str, str]:
@@ -812,7 +872,17 @@ async def preview_document(
             chemin, rendu = None, None
         else:
             chemin, rendu = job.get("partial_path") if job else None, "partial"
-        if not chemin or not os.path.isfile(chemin):
+        # Aperçu page à page : le partiel entier est assemblé ici depuis les
+        # pages (gardé tant qu'aucune n'a changé), il n'existe pas sur disque.
+        data = None
+        if rendu == "partial" and job and job.get("apercu_pages") and chemin:
+            data = await run_in_threadpool(
+                partiel_du_job, job, list(job.get("partial_pages") or []))
+            if data is None:
+                return Response(status_code=202, headers={"Cache-Control": "no-store",
+                                                          "X-Render": "pending",
+                                                          **_entetes_pages(job, doc.id)})
+        elif not chemin or not os.path.isfile(chemin):
             if rendu != "partial":
                 raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
             return Response(status_code=202, headers={"Cache-Control": "no-store",
@@ -828,7 +898,8 @@ async def preview_document(
                     {"Cache-Control": "no-store", "X-Render": "full"})
             except FileNotFoundError:
                 raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
-        data = await run_in_threadpool(_lire, chemin)
+        if data is None:
+            data = await run_in_threadpool(_lire, chemin)
         if filigrane:
             # Même règle que /translate/partial : un plan d'essai ne reçoit
             # que des pixels, et seules les pages traduites sont à protéger.

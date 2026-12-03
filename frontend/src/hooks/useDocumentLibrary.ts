@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import api, { authFetch } from '../services/api';
 import i18n from '../i18n';
+import { SourcePages } from '../lib/apercuPages';
 import { showToast } from '../components/ui/Toast';
 import type { PageStatus } from './useStreamingTranslation';
 import type { Avis } from '../lib/avis';
@@ -374,15 +375,21 @@ export function useDocumentLibrary() {
    *   blanc dès que ce détour échouait. La relance d'une traduction, elle, a
    *   besoin du fichier NATIF — elle appelle donc sans ce drapeau. */
   const getOriginalBlob = useCallback(async (
-    id: string, asPdf = false,
+    id: string, asPdf = false, ext?: string,
   ): Promise<Blob | undefined> => {
-    if (user) {
-      const q = asPdf ? '?as=pdf' : '';
+    if (!user) return undefined;
+    const telecharger = async (q: string) => {
       const res = await authFetch(`/api/documents/${id}/original${q}`);
       if (!res.ok) { await signalerStockageRequis(res); return undefined; }
       return res.blob();
+    };
+    // Présentation : l'original se lit page par page ; le PDF entier ne sert
+    // que si le serveur ne la découpe pas (20 diapositives ou moins).
+    if (asPdf && ext === 'pptx') {
+      return new SourcePages(`${id}.pptx`, `/api/documents/${id}/original/pages`, '',
+        () => telecharger('?as=pdf'));
     }
-    return undefined;
+    return telecharger(asPdf ? '?as=pdf' : '');
   }, [user]);
 
   const deleteDocument = useCallback(async (id: string) => {
