@@ -302,6 +302,13 @@ export default function PdfViewer({
     return () => clearTimeout(t);
   }, [sourceFile]);
   const attendOrig = !!sourceFile && !delaiOrig && (!docOrig || origPeint !== docOrig);
+  // Page de l'original demandée mais pas encore dessinée (servie page par page,
+  // elle peut arriver plusieurs secondes après) : le canevas garde l'ancienne
+  // page, on le dit. Seulement passé un court délai, pour ne pas clignoter à
+  // chaque changement de page ordinaire.
+  const [origPageAttendue, setOrigPageAttendue] = useState(false);
+  // Dernière page de l'original dessinée AVEC son contenu.
+  const [origPagePeinte, setOrigPagePeinte] = useState<number | null>(null);
 
   // Échelle de base d'un panneau pour une page de `pageW` × `pageH` : celle où
   // elle tient dans le cadre. `zoom` s'y applique ensuite comme multiplicateur.
@@ -467,10 +474,21 @@ export default function PdfViewer({
   useEffect(() => {
     let active = true;
     const taches: any[] = [];
+    let attente: ReturnType<typeof setTimeout> | undefined;
     if (docOrig) {
+      attente = setTimeout(() => { if (active) setOrigPageAttendue(true); }, 400);
       peindre(docOrig, 'pdf-canvas-original', () => active, taches)
-        .then((ok) => { if (ok && active) setOrigPeint(docOrig); })
-        .catch((e) => signaler(active)(e));
+        .then((ok) => {
+          if (!ok || !active) return;
+          setOrigPeint(docOrig);
+          if (!(docOrig instanceof ApercuPages) || docOrig.estPrete(currentPage)) setOrigPagePeinte(currentPage);
+        })
+        .catch((e) => signaler(active)(e))
+        .finally(() => {
+          if (!active) return;
+          clearTimeout(attente);
+          setOrigPageAttendue(false);
+        });
     } else {
       // Pas de source : panneau VIDE plutôt qu'un document étranger, mais au
       // format du document.
@@ -486,9 +504,19 @@ export default function PdfViewer({
     }
     return () => {
       active = false;
+      clearTimeout(attente);
       taches.forEach((t) => { try { t.cancel(); } catch { /* déjà fini */ } });
     };
   }, [docOrig, currentPage, zoom, compact, rideau, gabaritVide, tailleCadre]);
+  // Sans original, aucune page n'est attendue.
+  useEffect(() => { if (!docOrig) setOrigPageAttendue(false); }, [docOrig]);
+  // Original servi page par page : une page pas encore convertie est dessinée
+  // VIDE (au bon format) — c'est une attente, pas une page blanche.
+  // Jusqu'à ce que son contenu soit DESSINÉ : prête mais encore en
+  // téléchargement, le canevas montre toujours la page vide.
+  const origPageVide = !!origParPages
+    && (!origParPages.estPrete(currentPage) || origPagePeinte !== currentPage);
+  const origChargement = sourceLoading || origPageAttendue || origPageVide;
 
   // Panneau TRADUIT : la page n'y est dessinée que si le serveur l'a déclarée
   // traduite ET qu'elle existe dans le document. Sinon : un fond neutre à la
@@ -586,17 +614,19 @@ export default function PdfViewer({
         style={{ flexShrink: 0, display: voletVu && voletVu !== 'source' ? 'none' : undefined }}
       >
         {!rideau && <span className="cv-lang-badge fr">{libelleSource}</span>}
-        <div className="cv" id="cv-fr" style={sourceLoading ? { position: 'relative' } : undefined}>
+        <div className="cv" id="cv-fr" style={origChargement ? { position: 'relative' } : undefined}>
           <canvas
             id="pdf-canvas-original"
             style={{ display: 'block', height: 'auto', margin: '0 auto' }}
           />
-          {sourceLoading && (
+          {origChargement && (
             <div
               style={{
                 position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
                 alignItems: 'center', justifyContent: 'center', gap: '12px',
-                background: 'rgba(248,250,252,0.75)', backdropFilter: 'blur(1px)', color: 'var(--gray-500)',
+                // Page attendue : le canevas montre une AUTRE page, on la cache.
+                background: origPageAttendue || origPageVide ? '#f8fafc' : 'rgba(248,250,252,0.75)',
+                backdropFilter: 'blur(1px)', color: 'var(--gray-500)',
               }}
             >
               <motion.span

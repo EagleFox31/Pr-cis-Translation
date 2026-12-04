@@ -94,6 +94,11 @@ export class ApercuPages extends Blob {
     return this.fini && this.secours !== null;
   }
 
+  /** La page `n` a un contenu à montrer (sinon `getPage` rend une page vide). */
+  estPrete(n: number): boolean {
+    return this.pretes.has(n) || this.complet;
+  }
+
   private cle(n: number): string {
     const rendu = this.filigranees.has(n) ? 'wm' : 'net';
     return `${n}:${this.fiche.versions[String(n)] ?? 0}:${rendu}`;
