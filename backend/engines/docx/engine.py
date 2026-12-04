@@ -153,11 +153,14 @@ class DOCXTranslatorEngine:
     # ── Réinjection dans les runs d'un <w:p> (Word) ──────────────────────────
 
     def _inject_paragraph(self, p_elem, translated_text):
-        matches = re.findall(r'\[\[(\d+)\]\](.*?)\[\[/\1\]\]', translated_text, re.DOTALL)
-        if not matches: return
-        match_dict = {int(idx): txt for idx, txt in matches}
-
         runs = p_elem.findall(f'{_w("r")}')
+        # Mêmes runs qu'à l'extraction : les runs « espace seule » ne sont pas
+        # envoyés et restent dans le document.
+        sources = [s for s in (''.join((t.text or '') for t in r.findall(f'{_w("t")}'))
+                               for r in runs) if s.strip()]
+        match_dict = runtags.morceaux(translated_text, sources)
+        if not match_dict: return
+
         valid_idx = 0
         for r_elem in runs:
             t_elems = r_elem.findall(f'{_w("t")}')
@@ -177,11 +180,15 @@ class DOCXTranslatorEngine:
     # ── Réinjection dans les runs d'un <a:p> (DrawingML / SmartArt) ──────────
 
     def _inject_drawing_paragraph(self, p_elem, translated_text):
-        matches = re.findall(r'\[\[(\d+)\]\](.*?)\[\[/\1\]\]', translated_text, re.DOTALL)
-        if not matches: return
-        match_dict = {int(idx): txt for idx, txt in matches}
-
         runs = p_elem.findall(f'.//{_a("r")}')
+        if runs:
+            sources = [s for s in (''.join((t.text or '') for t in r.findall(f'.//{_a("t")}'))
+                                   for r in runs) if s]
+        else:
+            sources = [''.join((t.text or '') for t in p_elem.findall(f'.//{_a("t")}'))]
+        match_dict = runtags.morceaux(translated_text, sources)
+        if not match_dict: return
+
         if runs:
             valid_idx = 0
             for r_elem in runs:
