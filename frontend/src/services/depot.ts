@@ -41,6 +41,21 @@ export function documentSourceDe(blob: Blob): string | undefined {
   return sourcesDocument.get(blob);
 }
 
+/** Dépôt depuis la bibliothèque refusé : `statut` distingue un original
+ *  disparu (404, 410) d'un serveur qui demande d'attendre (429, 503). */
+export class ErreurDepotDocument extends Error {
+  readonly statut: number;
+
+  constructor(statut: number) {
+    super(`depot_document_${statut}`);
+    this.statut = statut;
+  }
+
+  get sature(): boolean {
+    return this.statut === 429 || this.statut === 503;
+  }
+}
+
 async function creerDepotDocument(docId: string): Promise<string> {
   const appel = () => fetch(`${API_BASE}/api/upload/document/${encodeURIComponent(docId)}`, {
     method: 'POST',
@@ -48,7 +63,12 @@ async function creerDepotDocument(docId: string): Promise<string> {
   });
   let res = await appel();
   if (res.status === 401 && await refreshAccessToken()) res = await appel();
-  if (!res.ok) throw new Error(`depot_document_${res.status}`);
+  // Refus de débit ou service saturé : le serveur demande d'attendre, pas de
+  // renvoyer le fichier. Même patience que le dépôt d'un fichier choisi.
+  if (res.status === 429 || res.status === 503) {
+    res = await reessayerSiSature(appel, undefined, ESSAIS_APRES_REFUS);
+  }
+  if (!res.ok) throw new ErreurDepotDocument(res.status);
   const id = ((await res.json()) as { upload_id?: string }).upload_id;
   if (!id) throw new Error('depot_document_sans_id');
   return id;

@@ -185,6 +185,8 @@ async def tour_conversion(file_bytes: bytes, ext: str, use_cache: bool = True,
         return
     async with file_conversions.tour_async(a_l_avance=priorite == A_L_AVANCE):
         yield True
+
+
 # Le deck ENTIER d'un seul tenant a coûté 1 494 Mo à LibreOffice sur 75
 # diapositives (docs/etude-apercu-par-page.md), assez pour tuer le serveur à
 # 1 Go ; une diapositive seule : ~300 Mo, soit ~16 Mo de plus par diapositive.
@@ -626,6 +628,11 @@ _conversions_mutex = threading.Lock()
 # Après un échec, on ne relance pas à chaque lecture de la fiche : le lecteur
 # retombe sur la conversion d'un bloc, qui dira l'erreur.
 _PAUSE_APRES_ECHEC = 60.0
+# Dernier sondage de la fiche, par empreinte. Une conversion de fond qui attend
+# encore son tour est abandonnée quand plus aucun lecteur ne la sonde depuis
+# ce délai (le lecteur sonde toutes les 2 s) : deck quitté, rien à préparer.
+_sondages: dict[str, float] = {}
+_ABANDON_SANS_SONDAGE_S = 10.0
 
 
 def dossier_pages(file_hash: str) -> str:
@@ -673,9 +680,21 @@ def _decouper(pdf: bytes, file_hash: str, deja: set[int]) -> None:
     _ranger_pages(file_hash, pages)
 
 
-def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
+def _convertir_en_pages(lire: Callable[[], bytes], file_hash: str) -> None:
+    """Conversion de fond d'un deck servi page par page. Passe APRÈS les
+    conversions urgentes (un écran les attend), se refuse si la file est pleine
+    et s'abandonne si plus aucun lecteur ne sonde la fiche ; le fichier n'est
+    lu (`lire()`) qu'une fois le tour obtenu, aucun octet n'est retenu pendant
+    l'attente."""
+    def abandon() -> bool:
+        return time.monotonic() - _sondages.get(file_hash, 0.0) > _ABANDON_SANS_SONDAGE_S
     try:
-        pdf = convert_to_pdf_bytes(file_bytes, "pptx")
+        # PDF entier déjà en cache (dossier des pages purgé) : découpé sans
+        # passer par la file.
+        pdf = _lire_cache(os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pdf"))
+        if pdf is None:
+            with file_conversions.tour(a_l_avance=True, abandon=abandon):
+                pdf = convert_to_pdf_bytes(lire(), "pptx", tour_pris=True)
         deja = {int(n) for n in versions_pages(dossier_pages(file_hash))}
         n_pages = _nb_pages(pdf)
         if len(deja) < n_pages:
@@ -687,18 +706,29 @@ def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
         if fmt is not None and n_pages < fmt[0]:
             _formats[file_hash] = (n_pages, *fmt[1:])
         _echecs.pop(file_hash, None)
+    except ConversionAbandonnee as exc:
+        # File pleine ou deck quitté : pas un échec. Le prochain sondage
+        # relance (ou personne ne sonde plus, et il n'y a rien à faire).
+        logging.getLogger(__name__).info("Original page par page reporté : %s", exc)
     except Exception as exc:
-        _echecs[file_hash] = time.monotonic()
+        maintenant = time.monotonic()
+        with _conversions_mutex:
+            # Une pause écoulée ne sert plus : les vieilles entrées partent.
+            for h in [h for h, t in _echecs.items() if maintenant - t >= _PAUSE_APRES_ECHEC]:
+                del _echecs[h]
+            _echecs[file_hash] = maintenant
         logging.getLogger(__name__).warning("Original page par page : %s", exc)
     finally:
         with _conversions_mutex:
             if _conversions.get(file_hash) is threading.current_thread():
                 _conversions.pop(file_hash, None)
+                _sondages.pop(file_hash, None)
 
 
-def _lancer(file_bytes: bytes, file_hash: str) -> None:
+def _lancer(lire: Callable[[], bytes], file_hash: str) -> None:
     """Une seule conversion par document, même si plusieurs lecteurs
-    demandent sa fiche en même temps."""
+    demandent sa fiche en même temps. `lire()` est appelé par la conversion,
+    une fois son tour obtenu."""
     with _conversions_mutex:
         en_cours = _conversions.get(file_hash)
         if en_cours is not None and en_cours.is_alive():
@@ -706,7 +736,7 @@ def _lancer(file_bytes: bytes, file_hash: str) -> None:
         echec = _echecs.get(file_hash)
         if echec is not None and time.monotonic() - echec < _PAUSE_APRES_ECHEC:
             return
-        t = threading.Thread(target=_convertir_en_pages, args=(file_bytes, file_hash),
+        t = threading.Thread(target=_convertir_en_pages, args=(lire, file_hash),
                              name=f"original-{file_hash[:8]}", daemon=True)
         _conversions[file_hash] = t
         t.start()
@@ -742,10 +772,12 @@ def _a_lancer(file_hash: str) -> bool:
         return echec is None or time.monotonic() - echec >= _PAUSE_APRES_ECHEC
 
 
-def fiche_par_empreinte(file_hash: str, lire) -> dict | None:
+def fiche_par_empreinte(file_hash: str, lire, relire=None) -> dict | None:
     """`fiche_original` d'un PPTX connu par son empreinte. `lire()` rend son
     contenu ; il n'est appelé qu'à la première fiche, puis pour lancer une
-    conversion, jamais à chaque sondage."""
+    conversion, jamais à chaque sondage. `relire()` : lecture faite par la
+    conversion une fois son tour obtenu (un chemin relu plutôt que des octets
+    gardés pendant l'attente) ; par défaut, le contenu déjà lu ou `lire()`."""
     fmt = _formats.get(file_hash)
     contenu = None
     if fmt is None:
@@ -765,8 +797,14 @@ def fiche_par_empreinte(file_hash: str, lire) -> dict | None:
     versions = versions_pages(dossier_pages(file_hash))
     pretes = sorted(int(n) for n in versions if 1 <= int(n) <= total)
     if len(pretes) < total:
+        with _conversions_mutex:
+            if len(_sondages) > 256:
+                _sondages.clear()
+            _sondages[file_hash] = time.monotonic()
         if _a_lancer(file_hash):
-            _lancer(contenu if contenu is not None else lire(), file_hash)
+            if relire is None:
+                relire = (lambda: contenu) if contenu is not None else lire
+            _lancer(relire, file_hash)
     else:
         try:   # servi = récent : la borne du cache efface d'abord les plus anciens
             os.utime(os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pdf"))
@@ -818,7 +856,37 @@ def fiche_du_chemin(chemin: str) -> dict | None:
     empreinte = _empreintes.get((chemin, st.st_mtime_ns, st.st_size))
     if empreinte is None:
         empreinte = empreinte_fichier(chemin, lire())
-    return fiche_par_empreinte(empreinte, lire)
+    # La conversion relit le fichier à son tour : les octets lus ici pour
+    # l'empreinte et le format ne restent pas en mémoire pendant l'attente.
+    return fiche_par_empreinte(empreinte, lire, relire=lambda: lire_fichier(chemin))
+
+
+def taille_a_lire(chemin: str) -> int | None:
+    """Octets que la prochaine `fiche_du_chemin` lira dans la requête, None
+    si elle ne lira rien (empreinte et format déjà connus). OSError si le
+    fichier a disparu."""
+    st = os.stat(chemin)
+    empreinte = _empreintes.get((chemin, st.st_mtime_ns, st.st_size))
+    if empreinte is not None and empreinte in _formats:
+        return None
+    return st.st_size
+
+
+async def fiche_du_chemin_bornee(chemin: str) -> dict | None:
+    """`fiche_du_chemin` pour une route : la lecture de la première fiche
+    (jusqu'à 100 Mo) passe par le budget des lectures (`memoire.lectures`),
+    comme toute lecture de fichier reçu. Lève `memoire.SaturationLecture`
+    (→ 503) ou OSError (fichier disparu)."""
+    from starlette.concurrency import run_in_threadpool
+    from app.services import memoire
+    taille = await run_in_threadpool(taille_a_lire, chemin)
+    if taille is None:
+        return await run_in_threadpool(fiche_du_chemin, chemin)
+    rendre = await memoire.lectures.prendre(taille)
+    try:
+        return await run_in_threadpool(fiche_du_chemin, chemin)
+    finally:
+        rendre()
 
 
 def page_original(file_hash: str, n: int) -> bytes | None:

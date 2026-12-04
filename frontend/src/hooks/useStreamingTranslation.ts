@@ -8,6 +8,7 @@ import { deviceHeaders } from '../lib/device';
 import { messageErreur } from '../lib/messageErreur';
 import { phrasesAvis, TYPES_AVIS } from '../lib/avis';
 import { ApercuPages, type FichePages, type Secours } from '../lib/apercuPages';
+import { lireSuivi as lireSuiviCommun } from '../lib/lireSuivi';
 
 // Pas de valeur de repli : cf. usePdfPreview.ts — une clé écrite ici part dans
 // le dépôt, et le repli rendait l'oubli de `VITE_API_KEY` invisible.
@@ -15,31 +16,11 @@ const API_KEY = import.meta.env.VITE_API_KEY || '';
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 /** Reconnexions du flux d'événements avant de déclarer la connexion perdue. */
 const MAX_RECONNEXIONS = 5;
-/** Refus de débit (429) tolérés sur une lecture de suivi avant de rendre la réponse. */
-const ESSAIS_SUIVI = 5;
+const enTetesSuivi = (): Record<string, string> => ({ 'X-API-Key': API_KEY, ...authHeader() });
 
-/**
- * GET de suivi (`/partial`, `/result`) qui patiente quand le serveur demande
- * de ralentir : le délai `Retry-After` écoulé, la même lecture repart. Sans
- * ça, un 429 sur le dernier partiel laissait l'aperçu en retard d'une page,
- * et un 429 sur `/result` faisait passer une traduction réussie pour un échec.
- */
-async function lireSuivi(url: string, signal: AbortSignal, init: RequestInit = {}): Promise<Response> {
-  const lire = () => fetch(url, { ...init, headers: { 'X-API-Key': API_KEY, ...authHeader() }, signal });
-  let res = await lire();
-  for (let essai = 0; res.status === 429 && essai < ESSAIS_SUIVI; essai++) {
-    const secondes = Math.min(30, Math.max(1, Number(res.headers.get('Retry-After')) || 2));
-    // L'attente cède à l'abandon du suivi (nouvelle traduction, retour) : sans
-    // ça, la lecture d'un job quitté repartait jusqu'à 2 min 30 plus tard.
-    await new Promise<void>((ok, ko) => {
-      const minuteur = setTimeout(() => { signal.removeEventListener('abort', abandon); ok(); }, secondes * 1000);
-      const abandon = () => { clearTimeout(minuteur); ko(new DOMException('abandon', 'AbortError')); };
-      if (signal.aborted) abandon();
-      else signal.addEventListener('abort', abandon, { once: true });
-    });
-    res = await lire();
-  }
-  return res;
+/** Lecture de suivi qui patiente sur un 429 (cf. `lib/lireSuivi.ts`). */
+function lireSuivi(url: string, signal: AbortSignal, init: RequestInit = {}): Promise<Response> {
+  return lireSuiviCommun(url, enTetesSuivi, signal, init);
 }
 
 export type StopMode = 'pause' | 'cancel';
@@ -179,9 +160,8 @@ export function useStreamingTranslation(deviceSignals = true) {
     const docId = documentIdRef.current;
     if (!docId) return null;
     return async () => {
-      const res = await fetch(`${API_BASE}/api/documents/${docId}/preview`, {
-        headers: { 'X-API-Key': API_KEY, ...authHeader() }, cache: 'no-store',
-      });
+      const res = await lireSuiviCommun(`${API_BASE}/api/documents/${docId}/preview`,
+        enTetesSuivi, undefined, { cache: 'no-store' });
       if (res.status !== 200) throw new Error(`Aperçu : ${res.status}`);
       return res.arrayBuffer();
     };

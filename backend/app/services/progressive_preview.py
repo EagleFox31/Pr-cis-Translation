@@ -289,6 +289,7 @@ class ApercuParPage:
 
 _CACHE_ASSEMBLAGES_MAX = 8
 _cache_assemblages: dict[tuple, bytes] = {}
+_octets_assemblages = 0
 _verrou_assemblages = threading.Lock()
 
 
@@ -333,6 +334,19 @@ def assembler_depuis_dossier(dossier: str, total: int, pretes: list[int],
     """
     if mode not in ("pdf", "pptx"):
         raise ValueError(f"mode d'assemblage inconnu : {mode!r}")
+    cle, existantes = _cle_assemblage(dossier, total, pretes, mode, taille, tailles)
+    with _verrou_assemblages:
+        if cle in _cache_assemblages:
+            return _cache_assemblages[cle]
+    data = _assembler_pages(dossier, total, existantes, mode, taille, tailles)
+    if data is not None:
+        _garder_assemblage(cle, data)
+    return data
+
+
+def _cle_assemblage(dossier: str, total: int, pretes: list[int], mode: str,
+                    taille, tailles) -> tuple[tuple, list[int]]:
+    """Clé de cache d'un assemblage et pages réellement présentes sur disque."""
     existantes, dates = [], []
     for n in sorted(set(pretes)):
         try:
@@ -342,19 +356,65 @@ def assembler_depuis_dossier(dossier: str, total: int, pretes: list[int],
         existantes.append(n)
     cle = (dossier, mode, total, tuple(existantes), tuple(dates),
            tuple(taille or ()), tuple(map(tuple, tailles or ())))
+    return cle, existantes
+
+
+def _garder_assemblage(cle: tuple, data: bytes) -> None:
+    """Garde un assemblage, borné en nombre (`_CACHE_ASSEMBLAGES_MAX`) et en
+    octets (`APERCU_ASSEMBLES_MAX_BYTES`) ; les plus anciens partent d'abord."""
+    global _octets_assemblages
+    from app.config import APERCU_ASSEMBLES_MAX_BYTES as plafond
     with _verrou_assemblages:
-        if cle in _cache_assemblages:
-            return _cache_assemblages[cle]
-    data = _assembler_pages(dossier, total, existantes, mode, taille, tailles)
+        # Un seul état par dossier : l'ancien ne servira plus.
+        for ancienne in [c for c in _cache_assemblages if c[0] == cle[0]]:
+            _octets_assemblages -= len(_cache_assemblages.pop(ancienne))
+        if plafond is not None and len(data) > plafond:
+            return      # trop gros pour le cache : servi, pas gardé
+        while _cache_assemblages and (
+                len(_cache_assemblages) >= _CACHE_ASSEMBLAGES_MAX
+                or (plafond is not None and _octets_assemblages + len(data) > plafond)):
+            _octets_assemblages -= len(_cache_assemblages.pop(next(iter(_cache_assemblages))))
+        _cache_assemblages[cle] = data
+        _octets_assemblages += len(data)
+
+
+def _arguments_partiel(job: dict, pretes: list[int] | None):
+    fiche = job.get("apercu_pages") or {}
+    chemin = job.get("partial_path")
+    if not fiche or not chemin:
+        return None
+    if pretes is None:
+        pretes = job.get("partial_pages") or []
+    return (chemin + ".pages", int(fiche["total"]), list(pretes),
+            fiche.get("mode", "pptx"),
+            tuple(fiche.get("taille") or (960.0, 540.0)), fiche.get("tailles"))
+
+
+def partiel_en_cache(job: dict, pretes: list[int] | None = None) -> bytes | None:
+    """Aperçu entier déjà assemblé pour cet état des pages ; None s'il faut
+    l'assembler. Bloquant (un `stat` par page) : via `run_in_threadpool`."""
+    args = _arguments_partiel(job, pretes)
+    if args is None:
+        return None
+    dossier, total, pretes, mode, taille, tailles = args
+    if mode not in ("pdf", "pptx"):
+        return None
+    cle, _ = _cle_assemblage(dossier, total, pretes, mode, taille, tailles)
+    with _verrou_assemblages:
+        return _cache_assemblages.get(cle)
+
+
+async def partiel_du_job_borne(job: dict, pretes: list[int] | None = None) -> bytes | None:
+    """`partiel_du_job` pour une route : un assemblage déjà gardé est servi
+    tel quel ; sinon l'assemblage prend une place du compartiment `rendus`
+    (avant le thread : l'attente n'en occupe aucun), comme tout rendu lourd."""
+    from starlette.concurrency import run_in_threadpool
+    from app.services import memoire
+    data = await run_in_threadpool(partiel_en_cache, job, pretes)
     if data is not None:
-        with _verrou_assemblages:
-            # Un seul état par dossier : l'ancien ne servira plus.
-            for ancienne in [c for c in _cache_assemblages if c[0] == dossier]:
-                del _cache_assemblages[ancienne]
-            while len(_cache_assemblages) >= _CACHE_ASSEMBLAGES_MAX:
-                _cache_assemblages.pop(next(iter(_cache_assemblages)))
-            _cache_assemblages[cle] = data
-    return data
+        return data
+    async with memoire.rendus.place_async():
+        return await run_in_threadpool(partiel_du_job, job, pretes)
 
 
 def partiel_du_job(job: dict, pretes: list[int] | None = None) -> bytes | None:
@@ -362,17 +422,12 @@ def partiel_du_job(job: dict, pretes: list[int] | None = None) -> bytes | None:
     `apercu_pages`), assemblé à la demande ; None s'il n'a encore rien à
     montrer. `pretes` : liste relevée par l'appelant avant l'appel (sinon celle
     du job). Bloquant : à appeler via `run_in_threadpool`."""
-    fiche = job.get("apercu_pages") or {}
-    chemin = job.get("partial_path")
-    if not fiche or not chemin:
+    args = _arguments_partiel(job, pretes)
+    if args is None:
         return None
-    if pretes is None:
-        pretes = job.get("partial_pages") or []
-    return assembler_depuis_dossier(
-        chemin + ".pages", int(fiche["total"]), list(pretes),
-        fiche.get("mode", "pptx"),
-        taille=tuple(fiche.get("taille") or (960.0, 540.0)),
-        tailles=fiche.get("tailles"))
+    dossier, total, pretes, mode, taille, tailles = args
+    return assembler_depuis_dossier(dossier, total, pretes, mode,
+                                    taille=taille, tailles=tailles)
 
 
 def taille_diapositive(chemin_pptx: str) -> tuple[float, float]:

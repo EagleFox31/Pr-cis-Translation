@@ -151,6 +151,14 @@ if _filig_max != "none" and not _filig_max.isdigit():
     raise RuntimeError(f"FILIGRANE_CACHE_MAX_MO={_filig_max!r} : un nombre de Mo (ou none).")
 FILIGRANE_CACHE_MAX_BYTES: int | None = (None if _filig_max == "none"
                                          else (int(_filig_max) * 1024 * 1024) or None)
+# Aperçus entiers assemblés depuis les pages (mémoire du processus) : total en
+# Mo des assemblages gardés. Le nombre seul (8) laissait 8 partiels de plusieurs
+# dizaines de Mo en mémoire. `none` ou 0 = aucune limite de taille.
+_assembles_max = (os.getenv("APERCU_ASSEMBLES_MAX_MO") or "64").strip().lower()
+if _assembles_max != "none" and not _assembles_max.isdigit():
+    raise RuntimeError(f"APERCU_ASSEMBLES_MAX_MO={_assembles_max!r} : un nombre de Mo (ou none).")
+APERCU_ASSEMBLES_MAX_BYTES: int | None = (None if _assembles_max == "none"
+                                          else (int(_assembles_max) * 1024 * 1024) or None)
 # Une traduction que plus aucun Document ne cite est effacée au démarrage passé
 # ce délai : le temps qu'une relance après échec reprenne les pages déjà
 # traduites (et payées en appels IA) au lieu de tout refaire.
@@ -246,10 +254,10 @@ def _limite(nom: str) -> str | None:
     except ValueError:
         raise RuntimeError(f"{nom}={v!r} : format attendu « 10/minute » (ou none).") from None
     return v
-LIMITE_ENVOI = _limite("LIMITE_ENVOI")              # /upload
-LIMITE_APERCU_PDF = _limite("LIMITE_APERCU_PDF")    # /preview/pdf et /analyse
+LIMITE_ENVOI = _limite("LIMITE_ENVOI")              # /upload et /upload/document
+LIMITE_APERCU_PDF = _limite("LIMITE_APERCU_PDF")    # /preview/pdf et /translate/analyse
 LIMITE_TRADUCTION = _limite("LIMITE_TRADUCTION")    # /translate (y compris l'envoi direct)
-LIMITE_SUIVI = _limite("LIMITE_SUIVI")              # /partial et /result
+LIMITE_SUIVI = _limite("LIMITE_SUIVI")              # /partial, /result et pages d'aperçu
 LIMITE_DOCUMENTS = _limite("LIMITE_DOCUMENTS")      # téléchargement, original, aperçu, images
 # Budget des lectures de fichiers reçus (aperçu, analyse, traduction) : mémoire
 # totale (Mo) que les lectures simultanées peuvent retenir. Vide/none/0 = aucune

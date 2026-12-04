@@ -39,7 +39,7 @@ import { openNouveautes } from '../components/nouveautes/nouveautesBus';
 import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
-import { deposerDocument, documentSourceDe } from '../services/depot';
+import { deposerDocument, documentSourceDe, ErreurDepotDocument } from '../services/depot';
 import { texteAvis } from '../lib/avis';
 import { SourcePages } from '../lib/apercuPages';
 import { useOngletVisible } from '../hooks/useSondage';
@@ -304,8 +304,15 @@ export default function Home() {
         setSelectedFile(null);
         setSourceIsPdf(true);
         setSourceEnAttente(true);
-        getOriginalBlob(docSource, true).then((src) => {
-          if (openToken.current === token && src) {
+        // L'extension choisit la lecture page par page d'une présentation ;
+        // `SourcePages` est gardé tel quel (l'envelopper dans un File
+        // donnerait un fichier vide).
+        const ext = file.name.split('.').pop()?.toLowerCase();
+        getOriginalBlob(docSource, true, ext).then((src) => {
+          if (openToken.current !== token || !src) return;
+          if (src instanceof SourcePages) {
+            setSelectedFile(new SourcePages(file.name, src.chemin, src.requete, src.repli));
+          } else {
             setSelectedFile(new File([src], file.name, { type: 'application/pdf' }));
           }
         }).catch(() => { /* panneau gauche vide : le viewer le gère */ })
@@ -444,7 +451,13 @@ export default function Home() {
       let file: File;
       try {
         file = await deposerDocument(doc.id, doc.originalName);
-      } catch {
+      } catch (err) {
+        // Serveur qui demande d'attendre (429, 503) même après les essais :
+        // l'original est toujours là, il ne faut pas demander de le renvoyer.
+        if (err instanceof ErreurDepotDocument && err.sature) {
+          showToast('error', t('story.retry_unavailable_title'), t('server_errors.rate_limited'));
+          return false;
+        }
         // Original absent du serveur (404, 410) ou dépôt impossible : le
         // fichier doit être renvoyé.
         showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
@@ -887,7 +900,7 @@ export default function Home() {
     handleLibraryPreview({
       docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
       enCours: doc.status === 'translating',
-      source: getOriginalBlob(doc.id, true),
+      source: getOriginalBlob(doc.id, true, doc.ext),
     });
   };
   const handleBack = useCallback(() => {

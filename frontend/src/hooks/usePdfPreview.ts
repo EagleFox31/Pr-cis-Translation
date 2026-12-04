@@ -4,6 +4,7 @@ import { depotDe, postAvecFichier, reessayerSiSature } from '../services/depot';
 import i18n from '../i18n';
 import { messageServeur } from '../lib/erreurServeur';
 import { ApercuPages, SourcePages, type FicheOriginal } from '../lib/apercuPages';
+import { lireSuivi } from '../lib/lireSuivi';
 
 // Pas de valeur de repli : une clé écrite ici part dans le dépôt, et le repli
 // rendait l'oubli de `VITE_API_KEY` invisible — tout marchait avec la clé
@@ -128,7 +129,10 @@ export function usePdfPreview(
         });
       };
       const sonder = async (): Promise<void> => {
-        const res = await fetch(API_BASE + parPages.urlFiche, { headers: enTetes(), cache: 'no-store', signal: ctrl.signal });
+        // 429 : le délai `Retry-After` est respecté avant de relire la fiche ;
+        // sinon le repli `entier()` lançait la conversion complète au moment
+        // où le serveur demandait de ralentir.
+        const res = await lireSuivi(API_BASE + parPages.urlFiche, enTetes, ctrl.signal, { cache: 'no-store' });
         if (!res.ok) throw new Error(`Fiche : ${res.status}`);
         const fiche: FicheOriginal = await res.json();
         if (!active) return;
@@ -141,12 +145,14 @@ export function usePdfPreview(
         if (fiche.pretes.length < fiche.total) minuterie = setTimeout(relancer, 2000);
       };
       // Fiche illisible : avant la première page, le PDF entier ; ensuite,
-      // nouvel essai (les pages déjà affichées restent).
+      // nouvel essai (les pages déjà affichées restent). Les essais s'espacent
+      // (2, 4, 8… 30 s) sans s'arrêter : abandonner laissait les pages
+      // restantes blanches, sans message, tant que l'écran restait ouvert.
       const relancer = () => {
         sonder().catch((err) => {
-          if (!active) return;
+          if (!active || ctrl.signal.aborted) return;
           if (!apercu) { entier().catch(signaler); return; }
-          if (++echecs < 5) minuterie = setTimeout(relancer, 2000);
+          minuterie = setTimeout(relancer, Math.min(30_000, 2000 * 2 ** Math.min(echecs++, 4)));
         });
       };
       relancer();

@@ -1,4 +1,5 @@
 import { chargerPdfjs } from './pdfjs';
+import { lireSuivi } from './lireSuivi';
 
 /** Fiche d'un aperçu découpé en pages (`GET …/partial/{job}/pages`). */
 export interface FichePages {
@@ -161,7 +162,8 @@ export class ApercuPages extends Blob {
     if (secours && this.cache.has(SECOURS)) return this.depuisSecours(n, secours);
     return this.memoriser(this.cle(n), async () => {
       // Revalidée à chaque ouverture : 304 si la page n'a pas changé.
-      const res = await fetch(this.url(n), { headers: this.enTetes(), cache: 'no-cache' });
+      // 429 : on attend le délai annoncé au lieu d'afficher une page en erreur.
+      const res = await lireSuivi(this.url(n), this.enTetes, undefined, { cache: 'no-cache' });
       if (res.status === 404 && secours) return this.depuisSecours(n, secours);
       if (!res.ok) throw new Error(`Page ${n} : ${res.status}`);
       const [buf, pdfjsLib] = await Promise.all([res.arrayBuffer(), chargerPdfjs()]);

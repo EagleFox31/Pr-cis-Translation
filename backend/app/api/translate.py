@@ -347,8 +347,11 @@ async def upload_document_endpoint(
     if doc is None or doc.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Document introuvable.")
     original = doc.original_path
-    if not original or not os.path.isfile(original):
+    if not original or not await run_in_threadpool(os.path.isfile, original):
         raise HTTPException(status_code=410, detail="Original indisponible.")
+    # Le lien dur ne coûte rien, mais la copie de repli et la traduction qui
+    # suit, si : même garde que le dépôt d'un fichier choisi à l'écran.
+    await stockage.refuser_si_disque_plein()
 
     taille = {"octets": 0}
 
@@ -462,6 +465,8 @@ async def preview_pdf_endpoint(
     return Response(content=pdf_bytes, media_type="application/pdf")
 
 
+_DEPOT_PERDU = "Fichier déposé introuvable ou expiré."
+
 # Le lecteur sonde la fiche toutes les 2 s et demande chaque page : le dépôt
 # n'est relu et haché qu'une fois (empreinte gardée par chemin, date et
 # taille, format du deck par empreinte), le contenu d'un dépôt ne change pas.
@@ -475,21 +480,22 @@ async def _depot_pptx(upload_id: str, user: "User") -> str | None:
     nom, chemin = trouve
     ext = nom.split(".")[-1].lower() if "." in nom else ""
     try:
-        trop_gros = os.path.getsize(chemin) > MAX_FILE_SIZE
+        trop_gros = await run_in_threadpool(os.path.getsize, chemin) > MAX_FILE_SIZE
     except OSError:
         raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
     return chemin if ext == "pptx" and not trop_gros else None
 
 
-_DEPOT_PERDU = "Fichier déposé introuvable ou expiré."
 
-
-def _fiche_du_depot(chemin: str) -> dict:
-    from app.services.office import fiche_du_chemin
+async def _fiche_du_depot(chemin: str) -> dict:
+    from app.services.office import fiche_du_chemin_bornee
     try:
-        fiche = fiche_du_chemin(chemin)
+        fiche = await fiche_du_chemin_bornee(chemin)
     except OSError:   # purgé entre la vérification et la lecture
         raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    except memoire.SaturationLecture as e:
+        raise HTTPException(status_code=503, detail="service_sature",
+                            headers={"Retry-After": str(e.attente)})
     return fiche if fiche is not None else {"entier": True}
 
 
@@ -503,7 +509,7 @@ async def preview_pages_fiche(request: Request, upload_id: str = Query(...),
     convertit d'un bloc par `/api/preview/pdf`. 410 : dépôt expiré."""
     verify_api_key(x_api_key)
     chemin = await _depot_pptx(upload_id, current_user)
-    fiche = {"entier": True} if chemin is None else await run_in_threadpool(_fiche_du_depot, chemin)
+    fiche = {"entier": True} if chemin is None else await _fiche_du_depot(chemin)
     return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
 
 
@@ -1464,8 +1470,8 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
         # est assemblé ici depuis les pages (gardé tant qu'aucune n'a changé).
         # Liste relevée AVANT l'assemblage : jamais en avance sur lui.
         pages_pretes = list(job.get("partial_pages") or [])
-        from app.services.progressive_preview import partiel_du_job
-        data = await run_in_threadpool(partiel_du_job, job, pages_pretes)
+        from app.services.progressive_preview import partiel_du_job_borne
+        data = await partiel_du_job_borne(job, pages_pretes)
         if data is None:
             raise HTTPException(status_code=202, detail="Aucune page prête pour l'instant.")
     elif ((not path or not os.path.exists(path)) and job.get("state") == "done"
@@ -1574,6 +1580,17 @@ def _versions_pages(dossier: str, pretes: list[int]) -> dict[str, int]:
     return versions
 
 
+def _filigrane_a_refaire(chemin: str) -> bool:
+    """La page filigranée `{n}.wm.pdf` manque ou date d'avant la page : la
+    servir demande une rastérisation. À date égale, on refait : la page a pu
+    être réécrite dans la même unité de temps que son filigrane."""
+    filigranee = chemin[:-len(".pdf")] + ".wm.pdf"
+    try:
+        return os.stat(filigranee).st_mtime_ns <= os.stat(chemin).st_mtime_ns
+    except OSError:
+        return True
+
+
 def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
     """Octets de la page à servir ; None si elle n'existe pas. Filigranée : on
     sert `{n}.wm.pdf`, rastérisé au besoin (absent, ou plus ancien que la page).
@@ -1585,13 +1602,12 @@ def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
         with open(chemin, "rb") as f:
             return f.read()
     filigranee = chemin[:-len(".pdf")] + ".wm.pdf"
-    # À date égale, on refait : la page a pu être réécrite dans la même
-    # unité de temps que son filigrane.
-    if (not os.path.isfile(filigranee)
-            or os.stat(filigranee).st_mtime_ns <= os.stat(chemin).st_mtime_ns):
+    if _filigrane_a_refaire(chemin):
         with open(chemin, "rb") as f:
             brut = f.read()
-        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None))
+        # Le fichier .wm.pdf du travail est lui-même le cache : pas de
+        # cache par compte en plus.
+        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None, portee=None))
     with open(filigranee, "rb") as f:
         return f.read()
 
@@ -1611,8 +1627,15 @@ async def translation_partial_page(job_id: str, n: int, request: Request,
         raise HTTPException(status_code=404, detail="Page pas encore prête.")
     filigrane, cibles = await _filigrane_du_job(job, current_user, db)
     a_filigraner = n in _page_filigranee([n], filigrane, cibles)
-    data = await run_in_threadpool(
-        _lire_page_servie, os.path.join(dossier, f"{n}.pdf"), a_filigraner)
+    chemin = os.path.join(dossier, f"{n}.pdf")
+    if a_filigraner and await run_in_threadpool(_filigrane_a_refaire, chemin):
+        # Rastérisation à faire : place prise avant le thread, comme tout
+        # filigrane (sinon le défilement d'un gros deck, voisines préchargées,
+        # rastérise en parallèle hors du plafond MEMOIRE_RASTER_MO).
+        async with memoire.rasterisation.place_async():
+            data = await run_in_threadpool(_lire_page_servie, chemin, True)
+    else:
+        data = await run_in_threadpool(_lire_page_servie, chemin, a_filigraner)
     if data is None:
         raise HTTPException(status_code=404, detail="Page introuvable.")
     return await reponse_page_pdf(request, data)

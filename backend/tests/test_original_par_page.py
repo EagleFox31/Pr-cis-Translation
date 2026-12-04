@@ -246,7 +246,8 @@ def test_service(ok, faux: FauxLibreOffice):
        len(lus_f) == 2 and f["pretes"] == list(range(1, 22)), len(lus_f))
 
     # Diapositive comptée mais jamais rendue : le total suit le PDF obtenu,
-    # la conversion n'est pas relancée à chaque sondage.
+    # la conversion n'est pas relancée à chaque sondage. Le PDF entier est déjà
+    # en cache : le fichier n'est pas relu.
     w, ht = office._formats[hd][1:]
     office._formats[hd] = (24, w, ht)
     lectures.clear()
@@ -255,11 +256,12 @@ def test_service(ok, faux: FauxLibreOffice):
     for _ in range(3):
         f = office.fiche_par_empreinte(hd, lire_d)
     ok("ORPHELINE  total recalé sur le PDF, plus de relance",
-       f["total"] == 23 and f["pretes"] == list(range(1, 24)) and len(lectures) == 1
+       f["total"] == 23 and f["pretes"] == list(range(1, 24)) and len(lectures) == 0
        and hd not in office._conversions, f"{f['total']} {len(lectures)}")
 
-    # Par chemin : une seule lecture à la 1re fiche (empreinte, format et
-    # lancement), aucune ensuite ; fichier réécrit = nouvelle empreinte.
+    # Par chemin : une lecture à la 1re fiche (empreinte, format), une par la
+    # conversion une fois son tour obtenu (aucun octet retenu pendant
+    # l'attente), aucune ensuite ; fichier réécrit = nouvelle empreinte.
     dossier = tempfile.mkdtemp(prefix="fiche-")
     chemin = os.path.join(dossier, "x.pptx")
     deck_g, deck_h = _deck(21, graine="G"), _deck(22, graine="H")
@@ -269,8 +271,8 @@ def test_service(ok, faux: FauxLibreOffice):
     office.lire_fichier = lambda p: lus_c.append(p) or lire_vrai(p)
     try:
         f1 = office.fiche_du_chemin(chemin)
-        n1 = len(lus_c)
         _fin_conversion(f1["empreinte"])
+        n1 = len(lus_c)
         office.fiche_du_chemin(chemin)
         n2 = len(lus_c)
         with open(chemin, "wb") as fh:
@@ -279,9 +281,10 @@ def test_service(ok, faux: FauxLibreOffice):
         _fin_conversion(f3["empreinte"])
     finally:
         office.lire_fichier = lire_vrai
-    ok("CHEMIN  1re fiche : une lecture ; sondage suivant : aucune", n1 == 1 and n2 == 1, f"{n1} {n2}")
+    ok("CHEMIN  1re fiche : une lecture + une par la conversion ; sondage suivant : aucune",
+       n1 == 2 and n2 == 2, f"{n1} {n2}")
     ok("CHEMIN  fichier réécrit : relu, nouvelle empreinte",
-       len(lus_c) == 2 and f3["empreinte"] == get_file_hash(deck_h) and f3["total"] == 22,
+       len(lus_c) == 4 and f3["empreinte"] == get_file_hash(deck_h) and f3["total"] == 22,
        f"{len(lus_c)} {f3['total']}")
     shutil.rmtree(dossier, ignore_errors=True)
     return deck
@@ -416,15 +419,16 @@ async def test_routes(ok, deck: bytes, tmp):
                 ok("SONDAGE  routes : 4 sondages sans relecture ni hachage",
                    a.status_code == b.status_code == p.status_code == 200
                    and not lus and not hachages, f"{len(lus)} lectures, {len(hachages)} hachages")
-                # Nouveau dépôt : lu une seule fois à la 1re fiche (la conversion
-                # lancée hache de son côté pour son propre cache : 2 au plus).
+                # Nouveau dépôt : lu une fois à la 1re fiche, une fois par la
+                # conversion à son tour (qui hache pour son propre cache : 2
+                # hachages au plus).
                 neuf = depots.creer(moi.id, "neuf.pptx",
                                     lambda q: open(q, "wb").write(_deck(21, graine="N")))
                 r = c.get(f"/api/preview/pages?upload_id={neuf}", headers=h)
-                ok("SONDAGE  1re fiche d'un dépôt : une lecture",
-                   r.status_code == 200 and len(lus) == 1 and len(hachages) <= 2,
-                   f"{r.status_code} {len(lus)} lectures, {len(hachages)} hachages")
                 _fin_conversion(r.json().get("empreinte", ""))
+                ok("SONDAGE  1re fiche d'un dépôt : une lecture + une par la conversion",
+                   r.status_code == 200 and len(lus) == 2 and len(hachages) <= 2,
+                   f"{r.status_code} {len(lus)} lectures, {len(hachages)} hachages")
             finally:
                 api_documents._lire, office.lire_fichier = lire_doc, lire_vrai
                 office.get_file_hash = hacher

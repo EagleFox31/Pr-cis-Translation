@@ -33,7 +33,7 @@ from app.services.documents import (chemin_traduction_du_document, pages_libres_
                                     traduction_partielle_du_document)
 from app.services.jobs import STATUTS_ARRET, STATUTS_REPRENABLES, jobs
 from app.services.office import convert_to_pdf_bytes, tour_conversion
-from app.services.progressive_preview import partiel_du_job
+from app.services.progressive_preview import partiel_du_job_borne
 from app.services.documents import FORMATS_LIBRES
 from app.services.translation_runner import render_translation_bytes
 from app.core.database import get_db
@@ -730,17 +730,20 @@ async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[s
     return doc.original_path, os.path.splitext(doc.original_name)[1].lstrip(".").lower()
 
 
-def _fiche_du_fichier(chemin: str, ext: str) -> dict:
-    """Le fichier n'est relu qu'à la première fiche ou pour lancer la
-    conversion : l'empreinte est gardée par (chemin, date, taille), le
-    format du deck par empreinte."""
-    from app.services.office import fiche_du_chemin
+async def _fiche_du_fichier(chemin: str, ext: str) -> dict:
+    """Le fichier n'est lu qu'à la première fiche (sous le budget des
+    lectures) et par la conversion : l'empreinte est gardée par (chemin, date,
+    taille), le format du deck par empreinte."""
+    from app.services.office import fiche_du_chemin_bornee
     if ext != "pptx":
         return {"entier": True}
     try:
-        fiche = fiche_du_chemin(chemin)
+        fiche = await fiche_du_chemin_bornee(chemin)
     except OSError:   # effacé entre la vérification et la lecture
         raise HTTPException(status_code=404, detail="Original introuvable.")
+    except memoire.SaturationLecture as e:
+        raise HTTPException(status_code=503, detail="service_sature",
+                            headers={"Retry-After": str(e.attente)})
     return fiche if fiche is not None else {"entier": True}
 
 
@@ -753,7 +756,7 @@ async def original_pages(doc_id: str, request: Request, user: User = Depends(req
     (40 à 110 s). Lance la conversion en arrière-plan. `{"entier": true}` :
     document servi d'un bloc par `/original?as=pdf`."""
     chemin, ext = await _original_stocke(doc_id, user, db)
-    fiche = await run_in_threadpool(_fiche_du_fichier, chemin, ext)
+    fiche = await _fiche_du_fichier(chemin, ext)
     return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
 
 
@@ -878,8 +881,7 @@ async def preview_document(
         # pages (gardé tant qu'aucune n'a changé), il n'existe pas sur disque.
         data = None
         if rendu == "partial" and job and job.get("apercu_pages") and chemin:
-            data = await run_in_threadpool(
-                partiel_du_job, job, list(job.get("partial_pages") or []))
+            data = await partiel_du_job_borne(job, list(job.get("partial_pages") or []))
             if data is None:
                 return Response(status_code=202, headers={"Cache-Control": "no-store",
                                                           "X-Render": "pending",
