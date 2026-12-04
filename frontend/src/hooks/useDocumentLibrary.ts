@@ -5,6 +5,8 @@ import i18n from '../i18n';
 import { showToast } from '../components/ui/Toast';
 import type { PageStatus } from './useStreamingTranslation';
 import type { Avis } from '../lib/avis';
+import { useSondage } from './useSondage';
+import { estSature, issueDe, lireRetryAfter, type IssueSondage } from '../services/sondage';
 
 /** Le serveur refuse l'accès à un document archivé (plus de 30 jours, compte
  *  sans stockage) par un 403 `stockage_requis`. On le dit à l'utilisateur au
@@ -33,6 +35,20 @@ export interface PreviewResult {
   attente?: FileAttente | null;
   /** 404 : la traduction n'existe plus sur le serveur. */
   missing?: boolean;
+  /** 429/503 : le serveur demande d'attendre ; `Retry-After` en secondes, ou
+   *  null s'il n'en donne pas. Absent pour toute autre réponse. */
+  sature?: number | null;
+}
+
+/** Lecture refusée : le statut et `Retry-After` servent au rythme du suivi. */
+export class ErreurLecture extends Error {
+  readonly status: number;
+  readonly retryAfter: number | null;
+  constructor(status: number, retryAfter: number | null) {
+    super(`lecture refusée ${status}`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
 }
 
 /** Place d'un document dans la file d'attente du serveur. */
@@ -187,14 +203,16 @@ export function useDocumentLibrary() {
   /** Relire la liste au serveur. Après un paiement, `paid` a changé côté
    *  base : sans relecture, le bouton continuerait d'afficher « Payer » sur un
    *  document que l'utilisateur vient de régler. */
-  const refresh = useCallback(async () => {
-    if (!user) return;
+  const refresh = useCallback(async (): Promise<IssueSondage> => {
+    if (!user) return { etat: 'ok' };
     try {
       const res = await api.get('/api/documents');
       if (res.ok) setDocuments((res.data as any[]).map(toMeta));
       setErreur(!res.ok);
+      return issueDe(res.status, res.ok, res.retryAfter);
     } catch {
       setErreur(true);
+      return { etat: 'echec' };
     } finally {
       setCharge(true);
     }
@@ -229,11 +247,9 @@ export function useDocumentLibrary() {
   //
   // On n'interroge QUE s'il y a quelque chose à suivre — un intervalle qui
   // tourne en permanence sur une bibliothèque au repos ne fait que du bruit.
-  useEffect(() => {
-    if (!user || !enCours) return;
-    const id = window.setInterval(() => { refresh(); }, 4000);
-    return () => clearInterval(id);
-  }, [user, enCours, refresh]);
+  // Ni onglet caché, ni rythme fixe : `useSondage` espace après un refus et
+  // respecte `Retry-After` (lot 5, M7).
+  const { sature: ralenti } = useSondage(!!user && enCours, 4000, refresh);
 
   /** Ajouter un document (blob + meta). Visiteur = mémoire, Connecté = déjà fait côté backend. */
   const saveDocument = useCallback(async (
@@ -310,6 +326,10 @@ export function useDocumentLibrary() {
       const res = await authFetch(`/api/documents/${id}/preview${q}`);
       if (res.status === 404) {
         return { blob: null, full: false, inProgress: false, pretes: {}, etats: {}, missing: true };
+      }
+      if (estSature(res.status)) {
+        return { blob: null, full: false, inProgress: true, pretes: {}, etats: {},
+                 sature: lireRetryAfter(res.headers.get('Retry-After')) };
       }
       if (!res.ok) { await signalerStockageRequis(res); return undefined; }
       const render = res.headers.get('X-Render');
@@ -403,7 +423,7 @@ export function useDocumentLibrary() {
     if (!user) return vide;
     const res = await api.get(`/api/documents/${id}/pages-illisibles`);
     if (res.status === 404) return vide;
-    if (!res.ok) throw new Error(`pages-illisibles ${res.status}`);
+    if (!res.ok) throw new ErreurLecture(res.status, res.retryAfter);
     return { ...vide, ...(res.data as Partial<PagesIllisibles>) };
   }, [user]);
 
@@ -424,7 +444,7 @@ export function useDocumentLibrary() {
     return { ok: false, message: res.status === 402 || res.status === 409 ? message : null };
   }, [user, refresh]);
 
-  return { documents, loading, charge, erreur, refresh, saveDocument, getBlob, getPreviewBlob,
+  return { documents, loading, charge, erreur, ralenti, refresh, saveDocument, getBlob, getPreviewBlob,
            getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal,
            getIllegiblePages, setIllegiblePages };
 }

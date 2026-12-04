@@ -17,8 +17,20 @@ export function depotDe(blob: Blob): string | undefined {
   return depots.get(blob);
 }
 
+/** Refus de débit (429) tolérés avant de rendre la main. */
+const ESSAIS_APRES_REFUS = 5;
+
+function attendre(secondes: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
+    const t = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, secondes * 1000);
+    const stop = () => { clearTimeout(t); reject(new DOMException('aborted', 'AbortError')); };
+    signal.addEventListener('abort', stop, { once: true });
+  });
+}
+
 function envoyer(file: File, onProgress: (pct: number) => void, signal: AbortSignal) {
-  return new Promise<{ status: number; body: { upload_id?: string } }>((resolve, reject) => {
+  return new Promise<{ status: number; body: { upload_id?: string }; retryAfter: number }>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_BASE}/api/upload?nom=${encodeURIComponent(file.name)}`);
     xhr.setRequestHeader('X-API-Key', API_KEY);
@@ -30,7 +42,7 @@ function envoyer(file: File, onProgress: (pct: number) => void, signal: AbortSig
     xhr.onload = () => {
       let body = {};
       try { body = JSON.parse(xhr.responseText); } catch { /* corps vide */ }
-      resolve({ status: xhr.status, body });
+      resolve({ status: xhr.status, body, retryAfter: Number(xhr.getResponseHeader('Retry-After')) || 0 });
     };
     xhr.onerror = () => reject(new Error('network'));
     xhr.onabort = () => reject(new DOMException('aborted', 'AbortError'));
@@ -39,14 +51,29 @@ function envoyer(file: File, onProgress: (pct: number) => void, signal: AbortSig
   });
 }
 
-/** Dépose le fichier ; renvoie son identifiant, ou null si le dépôt a échoué. */
+/**
+ * Dépose le fichier ; renvoie son identifiant, ou null si le dépôt a échoué.
+ *
+ * Un refus de débit (429) n'est pas un échec du dépôt : retomber sur l'envoi
+ * direct ferait partir le fichier trois fois (analyse, aperçu, traduction)
+ * au moment où le serveur demande de ralentir. On attend le délai annoncé
+ * (`onAttente` le signale à l'écran) puis on redépose.
+ */
 export async function deposer(
   file: File, onProgress: (pct: number) => void, signal: AbortSignal,
+  onAttente?: (secondes: number) => void,
 ): Promise<string | null> {
   const deja = depots.get(file);
   if (deja) return deja;
   let res = await envoyer(file, onProgress, signal);
   if (res.status === 401 && await refreshAccessToken()) res = await envoyer(file, onProgress, signal);
+  for (let essai = 0; res.status === 429 && essai < ESSAIS_APRES_REFUS; essai++) {
+    const secondes = Math.min(60, Math.max(1, res.retryAfter || 5));
+    onAttente?.(secondes);
+    await attendre(secondes, signal);
+    onProgress(0);
+    res = await envoyer(file, onProgress, signal);
+  }
   const id = res.status === 200 ? res.body.upload_id : undefined;
   if (!id) return null;
   depots.set(file, id);
@@ -74,6 +101,22 @@ export async function postAvecFichier(
   if (id && res.status === 410) {
     depots.delete(file);
     return appel(undefined);
+  }
+  return res;
+}
+
+/** Relance un appel refusé faute de place (503 `service_sature`, 429) après le
+ *  délai annoncé par `Retry-After` (borné à 30 s), au plus `essais` fois : le
+ *  serveur demande d'attendre, pas d'abandonner. */
+export async function reessayerSiSature(
+  appel: () => Promise<Response>, signal?: AbortSignal, essais = 3,
+): Promise<Response> {
+  let res = await appel();
+  for (let i = 0; (res.status === 503 || res.status === 429) && i < essais; i++) {
+    const secondes = Math.min(30, Math.max(1, Number(res.headers.get('Retry-After')) || 5));
+    if (signal) await attendre(secondes, signal);
+    else await new Promise((r) => setTimeout(r, secondes * 1000));
+    res = await appel();
   }
   return res;
 }

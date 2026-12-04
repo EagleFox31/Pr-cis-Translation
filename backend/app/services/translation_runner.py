@@ -26,19 +26,23 @@ import json
 import logging
 import os
 import re
+import contextlib
 import shutil
 import tempfile
 import threading
+import uuid
 
 import fitz
 
 
 import engines
 from app.config import logger, note
+from app.core.files import taille_source
 from app.services import extension as ext_service
 from app.services import avis_document, images_document, ocr, ocr_file, ocr_pages, render_cache
 from engines import runtags
 from app.services.jobs import ArretDemande, _dans_une_boucle_jetable, jobs
+from app.services.ocr_v2 import ppocr
 from app.services.office import convert_to_pdf_bytes
 from app.services.progressive_preview import (ProgressivePreview,
                                               ecrire_atomiquement)
@@ -532,23 +536,105 @@ def _textes_diapositives(pptx_eng) -> list[str]:
             for f in fichiers]
 
 
-def _sauver_original(original_path: str, file_bytes: bytes) -> None:
+def _sauver_original(original_path: str, file_bytes: "bytes | str",
+                     taille: int | None = None) -> None:
     """Pose l'original du job, sans jamais en laisser un incomplet.
 
     Il n'était écrit que s'il n'existait pas : écrit disque plein, il restait à
     0 octet, et chaque relance retombait sur ce fichier vide au lieu de le
     réécrire — le document devenait irrécupérable. Le dossier du job est nommé
     par l'empreinte des octets : à taille égale, le contenu est le même.
+    `file_bytes` : le contenu, ou le chemin du dépôt (copié sans être chargé).
+    `taille` : celle de la source, si déjà connue ; le dépôt n'est alors relu
+    que s'il faut vraiment le copier (purgé depuis, il ne manque qu'à ce moment).
     """
     try:
-        taille = os.path.getsize(original_path)
+        actuelle = os.path.getsize(original_path)
     except OSError:
-        taille = 0
-    if taille and (not file_bytes or taille == len(file_bytes)):
+        actuelle = 0
+    voulu = taille_source(file_bytes) if taille is None else taille
+    if actuelle and (not voulu or actuelle == voulu):
         return                  # déjà complet (ou rien de neuf pour le remplacer)
-    if not file_bytes:
+    if not voulu:
         raise ValueError("Fichier source vide : il doit être renvoyé.")
     ecrire_atomiquement(original_path, file_bytes)
+
+
+def _original_complet(original_path: str, taille: int) -> bool:
+    try:
+        return taille > 0 and os.path.getsize(original_path) == taille
+    except OSError:
+        return False
+
+
+def _preparer_original(original_path: str, file_bytes: "bytes | str",
+                       taille: int | None = None) -> str | None:
+    """Écrit l'original dans un brouillon, AVANT le verrou du compte.
+
+    Écrire 100 Mo sous le verrou faisait attendre toutes les autres demandes du
+    même compte. Le brouillon vit à la racine du magasin, hors des dossiers de
+    job : le ménage ne purge que ces dossiers, et un brouillon n'est cité par
+    aucun document. Rend None si l'original est déjà complet (rien à écrire).
+
+    Donné par le chemin du dépôt, le brouillon en est un lien dur (aucune
+    copie ; le dépôt reste réutilisable, aucun des deux n'est jamais réécrit
+    sur place), ou à défaut une copie disque à disque.
+    """
+    if taille is None:
+        taille = taille_source(file_bytes)
+    if not taille or _original_complet(original_path, taille):
+        return None
+    job_dir = os.path.dirname(original_path)
+    magasin = os.path.dirname(job_dir)
+    os.makedirs(magasin, exist_ok=True)
+    brouillon = os.path.join(
+        magasin, f"{os.path.basename(job_dir)}.{uuid.uuid4().hex}.part")
+    if isinstance(file_bytes, str):
+        try:
+            os.link(file_bytes, brouillon)
+        except FileNotFoundError:
+            raise                           # dépôt purgé : rien à copier
+        except OSError:
+            try:
+                shutil.copyfile(file_bytes, brouillon)
+            except BaseException:
+                # Copie interrompue (disque plein) : pas encore inscrit pour le
+                # ménage de fin de requête, le brouillon partiel est effacé ici.
+                with contextlib.suppress(OSError):
+                    os.remove(brouillon)
+                raise
+        else:
+            # Le lien garde la date du dépôt : daté de maintenant, il n'a pas
+            # l'air d'un brouillon abandonné pour le ménage (délai d'une heure).
+            with contextlib.suppress(OSError):
+                os.utime(brouillon)
+        return brouillon
+    with open(brouillon, "wb") as f:
+        f.write(file_bytes)
+    return brouillon
+
+
+def _poser_original(original_path: str, file_bytes: "bytes | str", brouillon: str | None,
+                    taille: int | None = None) -> None:
+    """Sous le verrou : un renommage du brouillon au lieu d'une écriture complète.
+
+    Brouillon absent ou renommage refusé (fichier ouvert sous Windows) :
+    l'écriture complète d'avant, qui sait attendre et ne laisse jamais
+    d'original incomplet.
+    """
+    # Une purge concurrente a pu effacer le dossier du job (encore cité par
+    # aucun document) : il est recréé avant de poser l'original.
+    os.makedirs(os.path.dirname(original_path), exist_ok=True)
+    if taille is None:
+        taille = taille_source(file_bytes)
+    if (brouillon and not _original_complet(original_path, taille)
+            and os.path.exists(brouillon)):
+        try:
+            os.replace(brouillon, original_path)
+            return
+        except OSError:
+            pass
+    _sauver_original(original_path, file_bytes, taille)
 
 
 # ── Reprise PPTX : chaque diapositive traduite est gardée dès qu'elle est finie ─
@@ -1347,7 +1433,8 @@ def _lecteur_ocr(translation_path: str, arret, on_event):
             if lecture is not None:
                 return lecture
             annoncer("ocr")
-            lecture = ocr.lire_page(src, page)
+            with ppocr.arret(arret):
+                lecture = ocr.lire_page(src, page)
             ocr_pages.ecrire(translation_path, page, lecture.statut,
                              lecture.motif, lecture.pdf)
         return lecture
@@ -1572,7 +1659,8 @@ def run_pdf_v2_job(
         if not budget:
             try:
                 with open(output_path, "rb") as f:
-                    render_cache.store_render(f.read(), translation_path, marque)
+                    render_cache.store_render(f.read(), translation_path, marque,
+                                              ext="pdf")
             except OSError as e:
                 logger.warning("Rendu du job non conservé : %s", e)
 

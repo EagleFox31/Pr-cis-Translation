@@ -42,8 +42,9 @@ précèdent appartiennent à la phase de mise au point ; leurs caches ont été
 purgés, aucune collision n'est possible.
 """
 
-__version__ = "1.0.17"
+__version__ = "1.0.18"
 
-#: Jeton porté par le NOM des rendus en cache (`…render.v1.0.0.pdf`).
+#: Jeton porté par le NOM des rendus en cache des PDF (`…render.v1.0.0.pdf`).
+#: Les rendus PPTX/DOCX portent la version de leur propre moteur (M3).
 #: DÉRIVÉ de la version : les deux ne peuvent plus diverger.
 ENGINE_VERSION = f"v{__version__}"
