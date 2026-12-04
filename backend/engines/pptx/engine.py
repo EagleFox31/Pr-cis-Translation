@@ -9,7 +9,7 @@ from pathlib import Path
 from collections import defaultdict
 
 from engines import runtags        # contrat des balises de runs (et sa réparation)
-from engines.pptx import debordement
+from engines.pptx import debordement, smartart
 from engines import incorpores     # objets incorporés (Excel, Word, PowerPoint)
 
 NAMESPACES = {
@@ -807,8 +807,8 @@ class PPTXTranslatorEngine:
                         target = rel.get("Target")
                         diag_path = (slides_dir / target).resolve()
                         if diag_path.exists():
-                            diag_id = diag_path.stem
-                            self._inject_in_xml(diag_path, slide_num, f"diag_{diag_id}", translation_map)
+                            self._injecter_smartart(diag_path, rels_tree, slides_dir,
+                                                    slide_num, translation_map)
 
                     # Charts
                     chart_rels = rels_tree.xpath("//*[@Type='http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart']")
@@ -893,6 +893,23 @@ class PPTXTranslatorEngine:
             with open(xml_path, "wb") as f:
                 f.write(etree.tostring(tree, encoding="utf-8", xml_declaration=True))
         return modified
+
+    def _injecter_smartart(self, diag_path, rels_tree, slides_dir, slide_num,
+                           translation_map) -> bool:
+        """Modèle du SmartArt, puis recopie dans son dessin mis en cache, celui
+        qu'affichent LibreOffice et la plupart des visionneuses (smartart.py)."""
+        avant = smartart.releve(etree.parse(str(diag_path)).getroot())
+        if not self._inject_in_xml(diag_path, slide_num, f"diag_{diag_path.stem}",
+                                   translation_map):
+            return False
+        apres = etree.parse(str(diag_path)).getroot()
+        dessin = smartart.chemin_dessin(apres, rels_tree, slides_dir)
+        if dessin is not None and dessin.exists():
+            arbre = etree.parse(str(dessin))
+            if smartart.recopier(arbre.getroot(), smartart.table(avant, apres)):
+                with open(dessin, "wb") as f:
+                    f.write(etree.tostring(arbre, encoding="utf-8", xml_declaration=True))
+        return True
 
     def _etat_debord(self, xml_path, root):
         """Mesure de l'ORIGINAL de la diapositive, prise une seule fois : la
@@ -1170,8 +1187,8 @@ class PPTXTranslatorEngine:
                 target = rel.get("Target")
                 diag_path = (slides_dir / target).resolve()
                 if diag_path.exists():
-                    diag_id = diag_path.stem
-                    if self._inject_in_xml(diag_path, slide_num, f"diag_{diag_id}", translation_map):
+                    if self._injecter_smartart(diag_path, rels_tree, slides_dir,
+                                               slide_num, translation_map):
                         modified = True
             
             chart_rels = rels_tree.xpath(
