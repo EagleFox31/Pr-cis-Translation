@@ -8,7 +8,7 @@ import time
 import unicodedata
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi import Response
 from fastapi.responses import JSONResponse
 from typing import Literal
@@ -19,9 +19,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import TRANSLATIONS_DIR, logger
-from app.services import avis_document, beta, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage
+from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
+from app.rate_limit import limite
+from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, une_fois, usage
 from app.services.beta_meter import BetaCost
+from app.services.reponse_page import reponse_page_pdf
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
 from app.services.documents import copie_du_document as _copie_du_document, copie_prevue as _copie_prevue
@@ -30,7 +32,8 @@ from app.services.documents import (chemin_traduction_du_document, pages_libres_
                                     pages_selectionnees, reglages_de,
                                     traduction_partielle_du_document)
 from app.services.jobs import STATUTS_ARRET, STATUTS_REPRENABLES, jobs
-from app.services.office import convert_to_pdf_bytes
+from app.services.office import convert_to_pdf_bytes, tour_conversion
+from app.services.progressive_preview import partiel_du_job
 from app.services.documents import FORMATS_LIBRES
 from app.services.translation_runner import render_translation_bytes
 from app.core.database import get_db
@@ -444,6 +447,7 @@ async def get_document(
 # ── GET /documents/{id}/download ─────────────────────────────────────────────
 
 @router.get("/{doc_id}/download")
+@limite(LIMITE_DOCUMENTS)
 async def download_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -452,6 +456,8 @@ async def download_document(
     # payées (PDF, PowerPoint ; Word : PDF des pages payées). En dernier, comme
     # `as` sur /original.
     sans_libres: str | None = Query(None),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Téléchargement du fichier traduit (ou original si pas encore traduit).
 
@@ -499,9 +505,12 @@ async def download_document(
     if not trad:
         if not doc.original_path or not os.path.isfile(doc.original_path):
             raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
-        data = await run_in_threadpool(_lire, doc.original_path)
-        return Response(content=data, media_type="application/octet-stream",
-                        headers={"Content-Disposition": _piece_jointe(doc.original_name)})
+        try:
+            return await envoi.envoyer_fichier(
+                doc.original_path, "application/octet-stream",
+                {"Content-Disposition": _piece_jointe(doc.original_name)})
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
 
     # `translated_path` désigne la TRADUCTION stockée (JSON), pas un rendu.
     #
@@ -528,14 +537,17 @@ async def download_document(
             # ne sont pas la traduction que le client a payée.
             return _garder_pages(data, livrables) if ext == "pdf" else data
         if ext == "pdf":
-            cached = render_cache.cache_valid(trad)
-            if cached:
-                with open(cached, "rb") as f:
-                    return f.read()
-            marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
-            data = _render_or_404(doc, ext, trad=trad)
-            render_cache.store_render(data, trad, marque, avant)
-            return data
+            # Même verrou par document que l'aperçu : un deuxième clic (ou un
+            # aperçu) pendant le rendu attend et reprend le résultat en cache.
+            with render_cache.build_lock(trad):
+                cached = render_cache.cache_valid(trad, ext)
+                if cached:
+                    with open(cached, "rb") as f:
+                        return f.read()
+                marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
+                data = _render_or_404(doc, ext, trad=trad)
+                render_cache.store_render(data, trad, marque, avant, ext=ext)
+                return data
         # Format natif non-PDF : jamais le cache d'aperçu.
         return _render_or_404(doc, ext, trad=trad)
 
@@ -545,7 +557,41 @@ async def download_document(
         livrables = set(livrables) - retirer
         if not livrables:
             raise HTTPException(status_code=402, detail="Aucune page payée à livrer.")
-    data = await run_in_threadpool(_build)
+    # Rendu déjà en cache : une simple lecture, sans place à attendre. Sinon la
+    # place du compartiment « rendus » se prend AVANT le thread.
+    # La lecture ne passe PAS par `_build` : si le cache disparaît entre le test
+    # et la lecture (traduction complétée, purge), on retombe sur le chemin
+    # normal, où `_build` ne s'exécute jamais sans sa place.
+    data = None
+    if ext == "pdf" and livrables is None:
+        cache = render_cache.cache_valid(trad, ext)
+        # Rien à retirer : le rendu en cache EST le fichier livré, envoyé en
+        # flux sans passer par la mémoire (M2).
+        if cache and not retirer and not await run_in_threadpool(
+                ocr_pages.pages_retirees, trad):
+            base = os.path.splitext(doc.original_name)[0]
+            try:
+                return await envoi.envoyer_fichier(
+                    cache, "application/pdf",
+                    {"Content-Disposition": _piece_jointe(f"{base}_TRADUIT.pdf")})
+            except OSError:
+                pass        # cache effacé entre-temps : chemin normal
+        if cache:
+            try:
+                data = await run_in_threadpool(_lire, cache)
+            except OSError:
+                data = None
+    if data is None:
+        async def _rendre() -> bytes:
+            async with memoire.rendus.place_async():
+                return await run_in_threadpool(_build)
+        # Demandes identiques simultanées (double clic, deux onglets) : un seul
+        # rendu, partagé. La date de la traduction entre dans la clé : une
+        # traduction modifiée entre-temps ne reprend pas l'ancien rendu.
+        cle = (trad, render_cache.mtime_de(trad), ext,
+               bool(retirer and livrables is None and ext == "docx"),
+               frozenset(livrables) if livrables is not None else None)
+        data = await une_fois.telechargements.executer(cle, _rendre)
     if retirer and livrables is None and ext == "docx":
         data = await run_in_threadpool(_sans_pages_retirees, data, trad, retirer)
         ext = "pdf"
@@ -606,6 +652,7 @@ async def regler_libres(
 # ── GET /documents/{id}/original ─────────────────────────────────────────────
 
 @router.get("/{doc_id}/original")
+@limite(LIMITE_DOCUMENTS)
 async def original_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -613,6 +660,8 @@ async def original_document(
     # EN DERNIER, comme `page` sur /preview : un paramètre inséré avant `user`
     # décalerait les appels POSITIONNELS existants (dont les tests).
     as_: str | None = Query(None, alias="as"),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Le fichier SOURCE, tel qu'il a été déposé — ou converti en PDF.
 
@@ -642,14 +691,22 @@ async def original_document(
     _exiger_acces(user, doc)
     if not doc.original_path or not os.path.isfile(doc.original_path):
         raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
-    # Response explicite plutôt que FileResponse : évite les Range/206 qui
-    # peuvent faire échouer le fetch côté frontend (ERR_FAILED 206).
-    data = await run_in_threadpool(_lire, doc.original_path)
     ext = os.path.splitext(doc.original_name)[1].lstrip(".").lower()
+    if not (as_ == "pdf" and ext != "pdf"):
+        # Servi tel quel : en flux, jamais de 206 (voir `envoi`).
+        try:
+            return await envoi.envoyer_fichier(
+                doc.original_path,
+                "application/pdf" if ext == "pdf" else "application/octet-stream")
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
+    data = await run_in_threadpool(_lire, doc.original_path)
 
     if as_ == "pdf" and ext != "pdf":
         try:
-            data = await run_in_threadpool(convert_to_pdf_bytes, data, ext)
+            async with tour_conversion(data, ext) as tour_pris:
+                data = await run_in_threadpool(convert_to_pdf_bytes, data, ext,
+                                               tour_pris=tour_pris)
         except Exception:
             raise HTTPException(
                 status_code=500,
@@ -658,6 +715,64 @@ async def original_document(
 
     media = "application/pdf" if ext == "pdf" else "application/octet-stream"
     return Response(content=data, media_type=media)
+
+
+# ── GET /documents/{id}/original/pages ────────────────────────────────────────
+
+async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[str, str]:
+    """(chemin, extension) du fichier source, mêmes contrôles que /original."""
+    doc = await db.get(Document, doc_id)
+    if doc is None or doc.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    _exiger_acces(user, doc)
+    if not doc.original_path or not os.path.isfile(doc.original_path):
+        raise HTTPException(status_code=404, detail="Le fichier n'est plus disponible. Réessayez ou rechargez la page.")
+    return doc.original_path, os.path.splitext(doc.original_name)[1].lstrip(".").lower()
+
+
+def _fiche_du_fichier(chemin: str, ext: str) -> dict:
+    """Le fichier n'est relu qu'à la première fiche ou pour lancer la
+    conversion : l'empreinte est gardée par (chemin, date, taille), le
+    format du deck par empreinte."""
+    from app.services.office import fiche_du_chemin
+    if ext != "pptx":
+        return {"entier": True}
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # effacé entre la vérification et la lecture
+        raise HTTPException(status_code=404, detail="Original introuvable.")
+    return fiche if fiche is not None else {"entier": True}
+
+
+@router.get("/{doc_id}/original/pages")
+async def original_pages(doc_id: str, user: User = Depends(require_auth),
+                         db: AsyncSession = Depends(get_db)):
+    """Fiche de l'original servi page par page (gros PPTX) : un premier paquet
+    de diapositives s'affiche en ~10 s au lieu d'attendre toute la conversion
+    (40 à 110 s). Lance la conversion en arrière-plan. `{"entier": true}` :
+    document servi d'un bloc par `/original?as=pdf`."""
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    fiche = await run_in_threadpool(_fiche_du_fichier, chemin, ext)
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/{doc_id}/original/pages/{n}")
+async def original_page(doc_id: str, n: int, request: Request,
+                        user: User = Depends(require_auth),
+                        db: AsyncSession = Depends(get_db)):
+    """PDF d'une page de l'original, 404 tant qu'elle n'est pas convertie."""
+    from app.services.office import empreinte_fichier, page_original
+    chemin, ext = await _original_stocke(doc_id, user, db)
+    if ext != "pptx":
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=404, detail="Original introuvable.")
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return await reponse_page_pdf(request, data)
 
 
 # ── GET /documents/{id}/preview ──────────────────────────────────────────────
@@ -691,7 +806,7 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
     Un partiel, lui, n'est ni lu ni écrit dans le cache (voir `_traduction`).
     """
     with render_cache.build_lock(trad):
-        cached = render_cache.cache_valid(trad)
+        cached = render_cache.cache_valid(trad, ext)
         if cached:
             with open(cached, "rb") as f:
                 return f.read()
@@ -699,11 +814,12 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
         data = _render_or_404(doc, ext, only_pages=None, trad=trad)
         if ext != "pdf":
             data = convert_to_pdf_bytes(data, ext)
-        render_cache.store_render(data, trad, marque, avant)
+        render_cache.store_render(data, trad, marque, avant, ext=ext)
         return data
 
 
 @router.get("/{doc_id}/preview")
+@limite(LIMITE_DOCUMENTS)
 async def preview_document(
     doc_id: str,
     user: User = Depends(require_auth),
@@ -714,6 +830,8 @@ async def preview_document(
     # nouvel argument optionnel se met à la fin — la suite de tests l'a montré
     # avant que ça n'atteigne quiconque.
     page: int | None = None,
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Aperçu de la traduction — rastérisé et filigrané pour un plan d'essai.
 
@@ -754,18 +872,40 @@ async def preview_document(
             chemin, rendu = None, None
         else:
             chemin, rendu = job.get("partial_path") if job else None, "partial"
-        if not chemin or not os.path.isfile(chemin):
+        # Aperçu page à page : le partiel entier est assemblé ici depuis les
+        # pages (gardé tant qu'aucune n'a changé), il n'existe pas sur disque.
+        data = None
+        if rendu == "partial" and job and job.get("apercu_pages") and chemin:
+            data = await run_in_threadpool(
+                partiel_du_job, job, list(job.get("partial_pages") or []))
+            if data is None:
+                return Response(status_code=202, headers={"Cache-Control": "no-store",
+                                                          "X-Render": "pending",
+                                                          **_entetes_pages(job, doc.id)})
+        elif not chemin or not os.path.isfile(chemin):
             if rendu != "partial":
                 raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
             return Response(status_code=202, headers={"Cache-Control": "no-store",
                                                       "X-Render": "pending",
                                                       **_entetes_pages(job, doc.id)})
-        data = await run_in_threadpool(_lire, chemin)
         filigrane, cibles = pages_filigranees(user, doc, job.get("pages"))
+        if not filigrane and rendu == "full":
+            # Résultat terminé, montré en clair : en flux (M2). Le partiel,
+            # lui, est remplacé pendant la traduction : lu en entier.
+            try:
+                return await envoi.envoyer_fichier(
+                    chemin, "application/pdf",
+                    {"Cache-Control": "no-store", "X-Render": "full"})
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Traduction indisponible. Relancez-la depuis la bibliothèque.")
+        if data is None:
+            data = await run_in_threadpool(_lire, chemin)
         if filigrane:
             # Même règle que /translate/partial : un plan d'essai ne reçoit
             # que des pixels, et seules les pages traduites sont à protéger.
-            data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+            async with memoire.rasterisation.place_async():
+                data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                                  portee=str(user.id))
         entetes = _entetes_pages(job, doc.id) if rendu == "partial" else {}
         return Response(content=data, media_type="application/pdf",
                         headers={"Cache-Control": "no-store",
@@ -814,12 +954,14 @@ async def preview_document(
     # demande, et rastériser 285 pages par requête coûterait plus que ce qu'on
     # évite.
     if clear and livrables is None:
-        cached = render_cache.cache_valid(trad)
+        cached = render_cache.cache_valid(trad, ext)
         if cached:
-            data = await run_in_threadpool(_lire, cached)
-            return Response(content=data, media_type="application/pdf",
-                            headers={"Cache-Control": "no-store",
-                                     "X-Render": "full"})
+            try:
+                return await envoi.envoyer_fichier(
+                    cached, "application/pdf",
+                    {"Cache-Control": "no-store", "X-Render": "full"})
+            except OSError:
+                pass        # cache effacé entre-temps : rendu normal
 
     def _build_complet() -> bytes:
         """Rendu INTÉGRAL, en PDF. Partiel : jamais conservé (voir `_traduction`)."""
@@ -829,9 +971,12 @@ async def preview_document(
         return _rendu_pdf_complet(doc, ext, trad)
 
     if fenetre is None:
-        data = await run_in_threadpool(_build_complet)
+        async with memoire.rendus.place_async():
+            data = await run_in_threadpool(_build_complet)
         if not clear:
-            data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+            async with memoire.rasterisation.place_async():
+                data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                                  portee=str(user.id))
         return Response(content=data, media_type="application/pdf",
                         headers={"Cache-Control": "no-store",
                                  "X-Render": "full"})
@@ -848,16 +993,18 @@ async def preview_document(
         fenetre &= livrables        # page non payée : celle de l'original
 
     def _build_page() -> bytes:
-        data = _render_or_404(doc, ext, only_pages=fenetre, trad=trad)
-        if not clear:
-            # ext == "pdf" garanti ici. Pages libres seules : inutile de
-            # rastériser les copies de l'original hors de la fenêtre.
-            vise = None if cibles is None else cibles & fenetre
-            if vise is None or vise:
-                data = rasterize_for_trial(data, vise)
-        return data
+        return _render_or_404(doc, ext, only_pages=fenetre, trad=trad)
 
-    data = await run_in_threadpool(_build_page)
+    async with memoire.rendus.place_async():
+        data = await run_in_threadpool(_build_page)
+    if not clear:
+        # ext == "pdf" garanti ici. Pages libres seules : inutile de
+        # rastériser les copies de l'original hors de la fenêtre.
+        vise = None if cibles is None else cibles & fenetre
+        if vise is None or vise:
+            async with memoire.rasterisation.place_async():
+                data = await run_in_threadpool(rasterize_for_trial, data, vise,
+                                              portee=str(user.id))
     return Response(content=data, media_type="application/pdf",
                     headers={"Cache-Control": "no-store",
                              "X-Render": "page"})
@@ -918,10 +1065,13 @@ def _invalider_rendu(trad: str) -> None:
 
 
 @router.get("/{doc_id}/images")
+@limite(LIMITE_DOCUMENTS)
 async def images_traduites(
     doc_id: str,
     user: User = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
+    # EN DERNIER (appels positionnels) : exigé par la limite de débit.
+    request: Request = None,
 ):
     """Images traduites du document, avec leur état (original ou traduite)."""
     doc = await _doc_traduit(db, user, doc_id)

@@ -4,6 +4,7 @@ import { motion } from 'motion/react';
 import { Loader2, Hourglass, Lock, FileX, ChevronsLeftRight } from 'lucide-react';
 import type { PagesIllisiblesVue } from '../../hooks/usePagesIllisibles';
 import { chargerPdfjs } from '../../lib/pdfjs';
+import { ApercuPages } from '../../lib/apercuPages';
 import ScanPageOverlay from './ScanPageOverlay';
 import type { Ajustement } from './ViewerToolbar';
 
@@ -104,6 +105,8 @@ interface PdfViewerProps {
   targetLabel?: string;
   /** true = chargement en cours (ne PAS afficher la démo). */
   previewLoading?: boolean;
+  /** Original encore en conversion : message d'attente sur son panneau. */
+  sourceLoading?: boolean;
   /** Manque de crédits (402) : pages à régler. Le panneau traduit affiche
    *  l'invitation à payer, avec le bouton dessous, au lieu du message d'attente. */
   creditsNeeded?: number | null;
@@ -154,6 +157,7 @@ export default function PdfViewer({
   sourceLabel,
   targetLabel,
   previewLoading = false,
+  sourceLoading = false,
   creditsNeeded,
   onBuyPages,
   pagesCovered,
@@ -260,8 +264,23 @@ export default function PdfViewer({
   // chaque nouvelle page traduite faisait clignoter toutes les autres.
   // Le traduit garde l'ancien document affiché pendant que le suivant s'ouvre ;
   // l'original, lui, change de document — on ne montre pas le précédent.
-  const docOrig = usePdfDoc(sourceFile, false);
-  const docTrad = usePdfDoc(translatedBlob, true);
+  // Aperçu servi page par page (traduction, ou original d'une longue
+  // présentation) : c'est déjà un document pour le lecteur, qui ne télécharge
+  // que les pages demandées. Rien à ouvrir ni à fermer ici.
+  const origParPages = sourceFile instanceof ApercuPages ? sourceFile : null;
+  const docOrigEntier = usePdfDoc(origParPages ? null : sourceFile, false);
+  const docOrig = origParPages ?? docOrigEntier;
+  const parPages = translatedBlob instanceof ApercuPages ? translatedBlob : null;
+  const docTradEntier = usePdfDoc(parPages ? null : translatedBlob, true);
+  const docTrad = parPages ?? docTradEntier;
+  // Les voisines de la page affichée arrivent d'avance : tourner la page ne
+  // fait pas attendre le réseau.
+  useEffect(() => {
+    for (const n of [currentPage, currentPage + 1, currentPage - 1]) {
+      parPages?.precharger(n);
+      origParPages?.precharger(n);
+    }
+  }, [parPages, origParPages, currentPage]);
   // Gabarit sans contenu : donne aux cadres le format du document (16:9 pour
   // une présentation, A4 sinon) avant l'arrivée du PDF — ou s'il n'arrive pas.
   const gabaritVide = useMemo(() => {
@@ -283,6 +302,13 @@ export default function PdfViewer({
     return () => clearTimeout(t);
   }, [sourceFile]);
   const attendOrig = !!sourceFile && !delaiOrig && (!docOrig || origPeint !== docOrig);
+  // Page de l'original demandée mais pas encore dessinée (servie page par page,
+  // elle peut arriver plusieurs secondes après) : le canevas garde l'ancienne
+  // page, on le dit. Seulement passé un court délai, pour ne pas clignoter à
+  // chaque changement de page ordinaire.
+  const [origPageAttendue, setOrigPageAttendue] = useState(false);
+  // Dernière page de l'original dessinée AVEC son contenu.
+  const [origPagePeinte, setOrigPagePeinte] = useState<number | null>(null);
 
   // Échelle de base d'un panneau pour une page de `pageW` × `pageH` : celle où
   // elle tient dans le cadre. `zoom` s'y applique ensuite comme multiplicateur.
@@ -448,10 +474,21 @@ export default function PdfViewer({
   useEffect(() => {
     let active = true;
     const taches: any[] = [];
+    let attente: ReturnType<typeof setTimeout> | undefined;
     if (docOrig) {
+      attente = setTimeout(() => { if (active) setOrigPageAttendue(true); }, 400);
       peindre(docOrig, 'pdf-canvas-original', () => active, taches)
-        .then((ok) => { if (ok && active) setOrigPeint(docOrig); })
-        .catch((e) => signaler(active)(e));
+        .then((ok) => {
+          if (!ok || !active) return;
+          setOrigPeint(docOrig);
+          if (!(docOrig instanceof ApercuPages) || docOrig.estPrete(currentPage)) setOrigPagePeinte(currentPage);
+        })
+        .catch((e) => signaler(active)(e))
+        .finally(() => {
+          if (!active) return;
+          clearTimeout(attente);
+          setOrigPageAttendue(false);
+        });
     } else {
       // Pas de source : panneau VIDE plutôt qu'un document étranger, mais au
       // format du document.
@@ -467,9 +504,19 @@ export default function PdfViewer({
     }
     return () => {
       active = false;
+      clearTimeout(attente);
       taches.forEach((t) => { try { t.cancel(); } catch { /* déjà fini */ } });
     };
   }, [docOrig, currentPage, zoom, compact, rideau, gabaritVide, tailleCadre]);
+  // Sans original, aucune page n'est attendue.
+  useEffect(() => { if (!docOrig) setOrigPageAttendue(false); }, [docOrig]);
+  // Original servi page par page : une page pas encore convertie est dessinée
+  // VIDE (au bon format) — c'est une attente, pas une page blanche.
+  // Jusqu'à ce que son contenu soit DESSINÉ : prête mais encore en
+  // téléchargement, le canevas montre toujours la page vide.
+  const origPageVide = !!origParPages
+    && (!origParPages.estPrete(currentPage) || origPagePeinte !== currentPage);
+  const origChargement = sourceLoading || origPageAttendue || origPageVide;
 
   // Panneau TRADUIT : la page n'y est dessinée que si le serveur l'a déclarée
   // traduite ET qu'elle existe dans le document. Sinon : un fond neutre à la
@@ -567,11 +614,31 @@ export default function PdfViewer({
         style={{ flexShrink: 0, display: voletVu && voletVu !== 'source' ? 'none' : undefined }}
       >
         {!rideau && <span className="cv-lang-badge fr">{libelleSource}</span>}
-        <div className="cv" id="cv-fr">
+        <div className="cv" id="cv-fr" style={origChargement ? { position: 'relative' } : undefined}>
           <canvas
             id="pdf-canvas-original"
             style={{ display: 'block', height: 'auto', margin: '0 auto' }}
           />
+          {origChargement && (
+            <div
+              style={{
+                position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+                alignItems: 'center', justifyContent: 'center', gap: '12px',
+                // Page attendue : le canevas montre une AUTRE page, on la cache.
+                background: origPageAttendue || origPageVide ? '#f8fafc' : 'rgba(248,250,252,0.75)',
+                backdropFilter: 'blur(1px)', color: 'var(--gray-500)',
+              }}
+            >
+              <motion.span
+                animate={{ rotate: 360 }}
+                transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
+                style={{ display: 'inline-flex' }}
+              >
+                <Loader2 size={30} strokeWidth={2.2} color="#2563eb" />
+              </motion.span>
+              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--gray-700)' }}>{t('preview.loading')}</span>
+            </div>
+          )}
         </div>
       </div>
 

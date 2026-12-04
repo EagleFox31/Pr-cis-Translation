@@ -36,7 +36,7 @@ from app.core.database import get_db, DATABASE_URL
 from app.core.security import create_access_token
 from app.models import Base, User, Document, UsageRecord
 from app.models.beta import BetaCampaign, BetaEnrollment, BetaUsage
-from app.services import beta, usage
+from app.services import beta, depots, usage
 from app.services.beta_meter import BetaCost, DEFAULT_LIMITS, office_cost, word_count
 from app.services.jobs import jobs
 from app.rate_limit import limiter
@@ -254,6 +254,27 @@ class BetaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await db.execute(select(UsageRecord))).scalars().all(), [])
             self.assertEqual((await beta.totals(db, enrollment["id"]))["pdf"]["units"], 3)
             self.assertNotIn("xlsx", await beta.totals(db, enrollment["id"]))
+
+    async def test_deposited_pdf_is_launched_from_disk_without_reading_it_whole(self):
+        enrollment = await self.activate_tester()
+        data = pdf(3)
+        with patch.object(depots, "DOSSIER", str(Path(self.temp.name) / "_depots")), \
+                patch.object(depots, "lire", side_effect=AssertionError("PDF read whole")):
+            sent = await self.client.post("/api/upload?nom=rapport.pdf", content=data,
+                headers={**self.tester_headers, "Content-Type": "application/octet-stream"})
+            self.assertEqual(sent.status_code, 200, sent.text)
+            upload_id = sent.json()["upload_id"]
+            result = await self.client.post("/api/translate", headers=self.tester_headers,
+                data={"upload_id": upload_id, "target_lang": "en", "use_beta": "1"})
+            self.assertEqual(result.status_code, 200, result.text)
+            originals = list(Path(self.temp.name).glob("*/original.pdf"))
+            self.assertEqual([p.read_bytes() for p in originals], [data])
+            deposited = Path(depots.DOSSIER) / upload_id / "fichier"
+            self.assertEqual(deposited.read_bytes(), data)
+        async with self.sessions() as db:
+            document = (await db.execute(select(Document))).scalar_one()
+            self.assertEqual(document.size_bytes, len(data))
+            self.assertEqual((await beta.totals(db, enrollment["id"]))["pdf"]["units"], 3)
 
     async def test_beta_document_preview_is_clear_and_downloadable_on_any_plan(self):
         # Règle (a) : une page payée par un crédit, bêta compris, appartient au

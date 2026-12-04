@@ -54,7 +54,7 @@ interface DocumentLibraryProps {
   }) => void;
   onDelete: (id: string) => void | Promise<void>;
   onClearAll: () => void;
-  getOriginalBlob: (id: string, asPdf?: boolean) => Promise<Blob | undefined>;
+  getOriginalBlob: (id: string, asPdf?: boolean, ext?: string) => Promise<Blob | undefined>;
   /** Un paiement vient d'aboutir : la liste doit être relue (le `paid` du
    *  document a changé côté serveur). */
   onPaid?: () => void;
@@ -70,12 +70,14 @@ interface DocumentLibraryProps {
   erreur?: boolean;
   /** Relit la liste (bouton « Réessayer »). */
   onRefresh?: () => void;
+  /** Le serveur a demandé d'attendre (429/503) : le suivi s'espace. */
+  ralenti?: boolean;
 }
 
 export default function DocumentLibrary({
   isOpen, onClose, documents, onPreview, onDelete, onClearAll,
   getOriginalBlob, onPaid, onRetry, onRetranslate, onStop,
-  loading: enChargement = false, erreur: enErreur = false, onRefresh,
+  loading: enChargement = false, erreur: enErreur = false, onRefresh, ralenti = false,
 }: DocumentLibraryProps) {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
@@ -148,7 +150,7 @@ export default function DocumentLibrary({
       filename: doc.filename,
       ext: doc.ext,
       enCours: doc.status === 'translating',
-      source: getOriginalBlob(doc.id, true),
+      source: getOriginalBlob(doc.id, true, doc.ext),
     });
   }, [getOriginalBlob, onPreview]);
 
@@ -259,6 +261,11 @@ export default function DocumentLibrary({
               </div>
             )}
 
+            {ralenti && listeVisible && (
+              <div className="list-state">
+                <Alert tone="info">{t('library.service_busy')}</Alert>
+              </div>
+            )}
             {loading ? (
               <div className="list list--loading" aria-busy="true">
                 {[0, 1, 2].map(i => <Skeleton key={i} height="60px" borderRadius="var(--radius)" />)}

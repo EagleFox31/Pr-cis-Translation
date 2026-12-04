@@ -102,7 +102,9 @@ export default function DocumentPreview({
   const { t } = useTranslation();
   const { sourcePdf, translatedPdf, loading, error } = usePdfPreview(sourceFile, translatedBlob, ext, translatedExt);
 
-  if (loading) {
+  // Original encore en conversion : l'attente plein cadre seulement s'il n'y a
+  // rien de traduit à montrer ; sinon le lecteur affiche déjà la traduction.
+  if (loading && !translatedPdf) {
     return (
       <div
         style={{
@@ -177,6 +179,7 @@ export default function DocumentPreview({
       translatedPageStatus={translatedPageStatus}
       sourceLabel={sourceLabel}
       previewLoading={previewLoading}
+      sourceLoading={loading}
       fileMissing={fileMissing}
       formatHint={formatHint}
       targetLabel={targetLabel}

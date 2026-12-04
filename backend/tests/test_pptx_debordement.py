@@ -35,7 +35,9 @@ def _slide(texte, corps="<a:bodyPr/>", cy=600000):
 def _moteur(xml):
     eng = PPTXTranslatorEngine()
     eng.temp_dir = Path(tempfile.mkdtemp(prefix="debord_"))
-    chemin = eng._slide_path(1)
+    # Chemin écrit en dur : `_slide_path` suit l'ordre d'affichage et ne
+    # connaît une diapositive qu'une fois son fichier présent.
+    chemin = eng.temp_dir / "ppt" / "slides" / "slide1.xml"
     chemin.parent.mkdir(parents=True)
     chemin.write_bytes(xml.encode())
     return eng, chemin
