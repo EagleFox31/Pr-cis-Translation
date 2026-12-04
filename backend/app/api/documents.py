@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import LIMITE_DOCUMENTS, TRANSLATIONS_DIR, logger
+from app.config import LIMITE_DOCUMENTS, LIMITE_SUIVI, TRANSLATIONS_DIR, logger
 from app.rate_limit import limite
 from app.services import avis_document, beta, envoi, extension, images_document, memoire, ocr_pages, render_cache, stockage, translation_runner, une_fois, usage
 from app.services.beta_meter import BetaCost
@@ -745,7 +745,8 @@ def _fiche_du_fichier(chemin: str, ext: str) -> dict:
 
 
 @router.get("/{doc_id}/original/pages")
-async def original_pages(doc_id: str, user: User = Depends(require_auth),
+@limite(LIMITE_SUIVI)
+async def original_pages(doc_id: str, request: Request, user: User = Depends(require_auth),
                          db: AsyncSession = Depends(get_db)):
     """Fiche de l'original servi page par page (gros PPTX) : un premier paquet
     de diapositives s'affiche en ~10 s au lieu d'attendre toute la conversion
@@ -757,6 +758,7 @@ async def original_pages(doc_id: str, user: User = Depends(require_auth),
 
 
 @router.get("/{doc_id}/original/pages/{n}")
+@limite(LIMITE_SUIVI)
 async def original_page(doc_id: str, n: int, request: Request,
                         user: User = Depends(require_auth),
                         db: AsyncSession = Depends(get_db)):

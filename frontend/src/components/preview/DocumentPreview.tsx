@@ -57,7 +57,7 @@ interface DocumentPreviewProps {
   onUnlock?: () => void;
   /** Pages d'aperçu non payées du document, et leur règlement. */
   pagesLibres?: number;
-  onBuyLibres?: () => void;
+  onBuyLibres?: () => void | Promise<unknown>;
   /** Pages illisibles du scan : carte de décision sur la page traduite. */
   scanPages?: PagesIllisiblesVue;
 }
@@ -133,6 +133,7 @@ export default function DocumentPreview({
   if (error) {
     return (
       <div
+        role="alert"
         style={{
           display: 'flex',
           flexDirection: 'column',
@@ -147,7 +148,7 @@ export default function DocumentPreview({
         }}
       >
         <AlertTriangle size={26} strokeWidth={2} />
-        <span style={{ fontSize: '13px' }}>{t('preview.error', { error })}</span>
+        <span style={{ fontSize: '13px' }}>{t('preview.error')}</span>
         <span style={{ fontSize: '12px', color: 'var(--color-text-secondary)' }}>
           {t('preview.error_hint')}
         </span>

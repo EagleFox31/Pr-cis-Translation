@@ -15,6 +15,7 @@ import { useDocumentLibrary, type DocMeta } from '../../hooks/useDocumentLibrary
 import { stopTranslation, type StopMode } from '../../hooks/useStreamingTranslation';
 import { useAuth } from '../../contexts/AuthContext';
 import { showToast } from '../ui/Toast';
+import { detailLisible } from '../../lib/messageErreur';
 
 export interface DemandeBibliotheque {
   bibliotheque: { action: 'apercu' | 'relance'; docId: string };
@@ -48,7 +49,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { refreshUser } = useAuth();
-  const { documents, charge, erreur, ralenti, refresh, getOriginalBlob, deleteDocument, clearAll } = useDocumentLibrary();
+  const { documents, charge, erreur, ralenti, refresh, getOriginalBlob, deleteDocument, deleteDocuments, clearAll } = useDocumentLibrary();
 
   const versAccueil = useCallback((action: 'apercu' | 'relance', docId: string) => {
     const state: DemandeBibliotheque = { bibliotheque: { action, docId } };
@@ -60,7 +61,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
     try {
       await stopTranslation(doc.jobId, mode);
     } catch (err) {
-      showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+      showToast('error', t('story.stop_failed'), detailLisible(err));
       throw err;
     }
     refresh();
@@ -80,6 +81,7 @@ export default function BibliothequeHote({ isOpen, onClose }: { isOpen: boolean;
         versAccueil('apercu', req.docId);
       }}
       onDelete={deleteDocument}
+      onDeleteMany={deleteDocuments}
       onClearAll={clearAll}
       getOriginalBlob={getOriginalBlob}
       onPaid={() => { refresh(); refreshUser(); }}

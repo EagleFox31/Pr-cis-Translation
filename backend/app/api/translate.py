@@ -16,6 +16,7 @@ import os
 import threading
 import secrets
 import time
+import shutil
 from typing import Literal
 
 from fastapi import (APIRouter, Depends, File, Form, Header, HTTPException,
@@ -319,6 +320,56 @@ async def upload_endpoint(
     return JSONResponse(content={"upload_id": depot_id, "taille": recu})
 
 
+@router.options("/api/upload/document/{doc_id}")
+async def upload_document_options(doc_id: str):
+    return JSONResponse(content={}, headers={
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-API-Key",
+    })
+
+
+@router.post("/api/upload/document/{doc_id}")
+@limite(LIMITE_ENVOI)
+async def upload_document_endpoint(
+    doc_id: str,
+    request: Request,
+    x_api_key: str = Header(None),
+    current_user: "User" = Depends(require_auth),
+    db: "AsyncSession" = Depends(get_db),
+):
+    """Dépôt à partir d'un document de la bibliothèque : l'original conservé
+    sur le serveur devient un dépôt (`upload_id`), sans repasser par le
+    navigateur. « Relancer » et « Traduire à nouveau » partent de là, comme un
+    fichier choisi à l'écran."""
+    verify_api_key(x_api_key)
+    doc = await db.get(Document, doc_id)
+    if doc is None or doc.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Document introuvable.")
+    original = doc.original_path
+    if not original or not os.path.isfile(original):
+        raise HTTPException(status_code=410, detail="Original indisponible.")
+
+    taille = {"octets": 0}
+
+    def ecrire(chemin: str) -> int:
+        # Lien dur : pas de copie d'un gros fichier ; copie en repli (autre
+        # volume, système de fichiers sans liens).
+        try:
+            os.link(original, chemin)
+        except OSError:
+            shutil.copyfile(original, chemin)
+        taille["octets"] = os.path.getsize(chemin)
+        return taille["octets"]
+
+    try:
+        depot_id = await run_in_threadpool(
+            depots.creer, current_user.id, doc.original_name, ecrire)
+    except FileNotFoundError:
+        raise HTTPException(status_code=410, detail="Original indisponible.")
+    return JSONResponse(content={"upload_id": depot_id, "taille": taille["octets"]})
+
+
 async def _fichier_recu(file: "UploadFile | None", upload_id: str,
                         user: "User", request: "Request",
                         db, chemin_pdf: bool = False) -> tuple[str, "bytes | str"]:
@@ -443,7 +494,8 @@ def _fiche_du_depot(chemin: str) -> dict:
 
 
 @router.get("/api/preview/pages")
-async def preview_pages_fiche(upload_id: str = Query(...),
+@limite(LIMITE_SUIVI)
+async def preview_pages_fiche(request: Request, upload_id: str = Query(...),
                               x_api_key: str = Header(None),
                               current_user: "User" = Depends(require_auth)):
     """Fiche de l'aperçu d'un fichier déposé, servi page par page (gros PPTX),
@@ -456,6 +508,7 @@ async def preview_pages_fiche(upload_id: str = Query(...),
 
 
 @router.get("/api/preview/pages/{n}")
+@limite(LIMITE_SUIVI)
 async def preview_page(n: int, request: Request, upload_id: str = Query(...),
                        x_api_key: str = Header(None),
                        current_user: "User" = Depends(require_auth)):
@@ -1480,7 +1533,8 @@ def _page_filigranee(pages_pretes: list[int], filigrane: bool,
 
 
 @router.get("/api/translate/partial/{job_id}/pages")
-async def translation_partial_pages(job_id: str, x_api_key: str = Header(None),
+@limite(LIMITE_SUIVI)
+async def translation_partial_pages(job_id: str, request: Request, x_api_key: str = Header(None),
                                     current_user: "User" = Depends(require_auth),
                                     db: AsyncSession = Depends(get_db)):
     """Fiche de l'aperçu page à page : nombre de pages, format (points PDF),
@@ -1543,6 +1597,7 @@ def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
 
 
 @router.get("/api/translate/partial/{job_id}/pages/{n}")
+@limite(LIMITE_SUIVI)
 async def translation_partial_page(job_id: str, n: int, request: Request,
                                    x_api_key: str = Header(None),
                                    current_user: "User" = Depends(require_auth),

@@ -5,6 +5,7 @@ import { postAvecFichier } from '../services/depot';
 import i18n from '../i18n';
 import { messageServeur } from '../lib/erreurServeur';
 import { deviceHeaders } from '../lib/device';
+import { messageErreur } from '../lib/messageErreur';
 import { phrasesAvis, TYPES_AVIS } from '../lib/avis';
 import { ApercuPages, type FichePages, type Secours } from '../lib/apercuPages';
 
@@ -697,7 +698,7 @@ export function useStreamingTranslation(deviceSignals = true) {
           };
           ouvrir();
         } catch (err) {
-          const m = err instanceof Error ? err.message : t('story.error_unknown');
+          const m = messageErreur(err, t('story.error_unknown'));
           setState((s) => ({ ...s, isTranslating: false, error: m }));
           reject(new Error(m));
         }
