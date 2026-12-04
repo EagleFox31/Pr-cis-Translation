@@ -33,6 +33,7 @@ import fitz  # PyMuPDF >= 1.23
 from . import reflow
 from . import polices
 from .version import ENGINE_VERSION
+from engines import runtags
 
 _log = logging.getLogger(__name__)
 
@@ -4993,17 +4994,26 @@ class PDFObjectEngine:
         col_w = max(b[2] for b in lbb) - min_left
         return spread <= max(0.5 * size, 0.03 * col_w)
 
+    @staticmethod
+    def _sources_balisees(el):
+        """Textes source des balises, dans l'ordre (None si illisibles : toute
+        espace rendue entre deux balises est alors gardée)."""
+        from . import tagging
+        try:
+            source = runtags.parse(tagging.tag_paragraph(el)[0])
+        except Exception:
+            return None
+        return [source[i] for i in sorted(source)] or None
+
     def _parse_translated_segments(self, el):
         """Reconstruit les segments {text, font, size, color} depuis le texte
         traduit balisé (`tr_tagged`) et la table de styles (`tr_segments`)."""
         tagged = el.get("tr_tagged") or ""
         meta = el.get("tr_segments") or []
         segs = []
-        for idx, txt in re.findall(r"\[\[(\d+)\]\](.*?)\[\[/\1\]\]",
-                                   tagged, re.DOTALL):
+        for i, txt in runtags.morceaux(tagged, self._sources_balisees(el)).items():
             if not txt:
                 continue
-            i = int(idx)
             m = meta[i] if 0 <= i < len(meta) else (meta[-1] if meta else {})
             if m.get("initiale"):
                 segs.extend(self._segs_avec_initiale(m, txt))
