@@ -21,8 +21,16 @@ interface ToastMessage {
 
 let toastListeners: Array<(t: ToastMessage) => void> = [];
 
-export function showToast(type: ToastType, title: string, message?: string, action?: ToastAction) {
-  const duration = type === 'error' ? 6000 : 4000;
+export interface ToastOptions {
+  /** Durée d'affichage en ms (par défaut : 6 s pour une erreur, 4 s sinon). */
+  duration?: number;
+}
+
+export function showToast(
+  type: ToastType, title: string, message?: string, action?: ToastAction, options?: ToastOptions,
+) {
+  // Un message qui propose une action reste le temps de la lire et d'agir.
+  const duration = options?.duration ?? (action ? 12000 : type === 'error' ? 6000 : 4000);
   const toast: ToastMessage = { id: Date.now().toString(), type, title, message, action, duration };
   // Ce que l'utilisateur voit échouer, le Journal le voit aussi.
   if (type === 'error') {

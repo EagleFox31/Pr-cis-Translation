@@ -56,6 +56,12 @@ from app.api.documents import (                           # noqa: E402
     STORAGE_BASE, download_document, preview_document,
 )
 
+# Ces routes sont appelées en direct, sans requête HTTP : la limite de débit
+# (qui en exige une) est coupée ici ; test_limite_debit la couvre.
+from app.rate_limit import limiter as _limiter  # noqa: E402
+if _limiter is not None:
+    _limiter.enabled = False
+
 SECRET = "TRADUCTION-CONFIDENTIELLE-XYZZY"
 
 
@@ -167,19 +173,19 @@ async def _run_checks(client, checks, ok):
 
         # ── Porte 1 : /documents/{id}/download ─────────────────────────────
         async with async_session() as db:
-            rep = await download_document(ctx["docs"][libre.id], libre, db)
+            rep = await racine.lu(await download_document(ctx["docs"][libre.id], libre, db))
             ok("DOWNLOAD  free sur une traduction : 402", rep.status_code == 402,
                f"status={rep.status_code}")
-            rep = await download_document(ctx["docs"][payant.id], payant, db)
+            rep = await racine.lu(await download_document(ctx["docs"][payant.id], payant, db))
             ok("DOWNLOAD  starter reçoit la traduction en clair",
                SECRET in _texte(rep.body))
 
         # ── Porte 2 : /documents/{id}/preview ──────────────────────────────
         async with async_session() as db:
-            rep = await preview_document(ctx["docs"][libre.id], libre, db)
+            rep = await racine.lu(await preview_document(ctx["docs"][libre.id], libre, db))
             ok("PREVIEW  free : AUCUN mot de la traduction extractible",
                SECRET not in _texte(rep.body))
-            rep = await preview_document(ctx["docs"][payant.id], payant, db)
+            rep = await racine.lu(await preview_document(ctx["docs"][payant.id], payant, db))
             ok("PREVIEW  starter : la traduction reste lisible en clair",
                SECRET in _texte(rep.body))
 

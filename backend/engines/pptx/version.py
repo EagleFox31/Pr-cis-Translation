@@ -18,6 +18,11 @@ ETAT A LA 1.0.0
 1.0.1 -- diapositives numerotees par leur POSITION dans presentation.xml
   (sldIdLst), plus par le nom de fichier slideN.xml (exports Google Slides
   en slide1000.xml, decks reordonnes).
+CACHE D'APERCU
+  Cette version entre dans le nom des apercus en cache
+  (`<traduction>.render.pptx-<version>.pdf`) : l'incrementer les rend
+  introuvables. Une montee de LibreOffice qui change le rendu s'annonce
+  aussi en incrementant cette version.
 """
 
 __version__ = "1.0.1"

@@ -2,6 +2,8 @@
  * Téléchargement d'une traduction : point d'entrée UNIQUE de tous les boutons
  * « Télécharger » (barre de l'aperçu, cartes de la bibliothèque). Le serveur
  * décide (402) ; ce hook traduit sa réponse, sans règle d'accès en double.
+ * `telechargerTraduction` réserve le document (`lancerAction`) : un second
+ * clic est ignoré et toutes les cartes du document montrent le même état.
  *
  * Au clic, le solde paie d'office ce qu'il peut (quota du forfait, puis pages
  * achetées). S'il reste des pages non payées, une fenêtre propose de les
@@ -9,13 +11,16 @@
  * aucune page payée, la même fenêtre annonce l'achat nécessaire : jamais de
  * renvoi muet vers les tarifs.
  */
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 
 import { authFetch } from '../../services/api';
 import { signalerStockageRequis } from '../../hooks/useDocumentLibrary';
+import { lancerAction, useActionDocument } from '../../hooks/useActionDocument';
+import { useGarderFocus } from '../../hooks/useGarderFocus';
+import { telechargerFichier } from '../../lib/telechargerFichier';
 import Button from '../ui/Button';
 import { showToast } from '../ui/Toast';
 import PaymentModal from '../payment/LazyPaymentModal';
@@ -44,17 +49,6 @@ export interface OptionsTelechargement {
 
 /** `ok` : fichier remis ; `libres` : la fenêtre a pris la main ; `echec` : rien. */
 export type IssueTelechargement = 'ok' | 'libres' | 'echec';
-
-function enregistrer(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  URL.revokeObjectURL(url);
-  document.body.removeChild(a);
-}
 
 /** Même suffixe que le nom donné par le serveur au fichier partiel. */
 const nomPartiel = (filename: string) => filename.replace(/(\.[^.]+)?$/, '_PARTIEL$1');
@@ -124,7 +118,7 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
       if (partiel && res.headers.get('content-type')?.startsWith('application/pdf')) {
         nom = nom.replace(/\.[^.]+$/, '.pdf');
       }
-      enregistrer(await res.blob(), nom);
+      telechargerFichier(await res.blob(), nom);
       return 'ok';
     } catch {
       showToast('error', t('libre_download.error'));
@@ -137,7 +131,9 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
    * peut (il a pu grossir depuis la traduction) : on ne fait payer que le reste.
    * Après paiement, le solde règle les pages achetées.
    */
-  const acheterLibres = useCallback(async (id: string, filename: string) => {
+  // Réservé comme un téléchargement : les clics répétés sont ignorés et la
+  // carte du document montre la même attente.
+  const acheterLibres = useCallback((id: string, filename: string) => lancerAction(id, 'telechargement', async () => {
     let r: Reglement | null = null;
     try { r = await regler(id); } catch { r = null; }
     if (!r) { showToast('error', t('libre_download.error')); return; }
@@ -147,12 +143,22 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
     if (r.pages_libres > 0) {
       setAchat({ id, filename, pages: r.pages_libres, telecharger: false });
     }
-  }, [regler, t]);
+  }), [regler, t]);
 
-  const continuer = useCallback(() => {
+  /** Point d'entrée des boutons : le document est réservé le temps du téléchargement. */
+  const telechargerTraduction = useCallback(
+    (id: string, filename: string) => lancerAction(id, 'telechargement', () => telecharger(id, filename)),
+    [telecharger],
+  );
+
+  // La fenêtre reste ouverte (bouton en chargement) jusqu'à la réponse : un
+  // second clic ne lance pas un second téléchargement. Un échec la laisse
+  // ouverte, le bouton redevient disponible.
+  const continuer = useCallback(async () => {
     if (!choix) return;
-    setChoix(null);
-    void telecharger(choix.id, choix.filename, true);
+    const { id, filename } = choix;
+    const issue = await lancerAction(id, 'telechargement', () => telecharger(id, filename, true));
+    if (issue === 'ok') setChoix((c) => (c?.id === id ? null : c));
   }, [choix, telecharger]);
 
   const acheter = useCallback(() => {
@@ -181,7 +187,7 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
           setAchat(null);
           onChange?.();
           if (!a) return;
-          if (a.telecharger) { void telecharger(a.id, a.filename); return; }
+          if (a.telecharger) { void telechargerTraduction(a.id, a.filename); return; }
           void regler(a.id).then((r) => {
             if (!r) showToast('error', t('libre_download.error'));
             else if (r.pages_debitees > 0) {
@@ -193,7 +199,7 @@ export function useTelechargementLibres({ onChange, onRegle, versTarifs }: Optio
     </>
   );
 
-  return { telecharger, acheterLibres, fenetre };
+  return { telechargerTraduction, acheterLibres, fenetre };
 }
 
 function FenetreLibres({ choix, tarifs, onAcheter, onContinuer, onClose }: {
@@ -202,14 +208,14 @@ function FenetreLibres({ choix, tarifs, onAcheter, onContinuer, onClose }: {
   const { t } = useTranslation();
   const uid = useId();
   const boite = useRef<HTMLDivElement>(null);
+  // Même état que les cartes du document : tant qu'une action tourne, les
+  // deux boutons sont inertes.
+  const { action } = useActionDocument(choix.id);
+  const occupe = action !== null;
 
-  useEffect(() => {
-    // Focus sur l'action principale (« Acheter »), dernier bouton de la fenêtre.
-    boite.current?.querySelector<HTMLButtonElement>('.ui-btn:last-of-type')?.focus();
-    const echap = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', echap);
-    return () => window.removeEventListener('keydown', echap);
-  }, [onClose]);
+  // Focus sur l'action principale (« Acheter »), dernier bouton de la fenêtre ;
+  // Tab bouclé dans la fenêtre, Échap ferme, le focus revient au bouton d'origine.
+  useGarderFocus(boite, onClose, '.ui-btn:last-of-type');
 
   return createPortal(
     <>
@@ -241,11 +247,14 @@ function FenetreLibres({ choix, tarifs, onAcheter, onContinuer, onClose }: {
         </div>
         <div className="tl-fenetre__actions">
           {choix.continuable ? (
-            <Button variant="secondary" onClick={onContinuer}>{t('libre_download.continue')}</Button>
+            <Button variant="secondary" onClick={onContinuer} disabled={occupe}
+              loading={action === 'telechargement'} loadingLabel={t('common.preparing')}>
+              {t('libre_download.continue')}
+            </Button>
           ) : (
             <Button variant="secondary" onClick={onClose}>{t('libre_download.close')}</Button>
           )}
-          <Button onClick={onAcheter}>
+          <Button onClick={onAcheter} disabled={occupe}>
             {tarifs && !choix.continuable
               ? t('libre_download.see_pricing')
               : t('libre_download.buy', { count: choix.libres })}

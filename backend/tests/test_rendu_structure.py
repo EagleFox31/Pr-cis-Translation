@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        cache, "en", None, debug)
         check(f"{mode} le job s'est terminé", os.path.isfile(sortie))
         check(f"{mode} le rendu du job est gardé pour la réouverture",
-              render_cache.cache_valid(cache) is not None)
+              render_cache.cache_valid(cache, "pdf") is not None)
 
         appels.update(ia=0, extraction=0)
         render_translation_bytes(original, cache, "pdf", "en")
