@@ -140,6 +140,25 @@ PREVIEW_CACHE_DIR = os.path.join(TRANSLATIONS_DIR, "_previews")
 # sont effacées (elles se refont à la demande). Sans borne, il ne faisait que
 # grossir.
 PREVIEW_CACHE_MAX_BYTES = int(os.getenv("PREVIEW_CACHE_MAX_MB", "500")) * 1024 * 1024
+# Pages filigranées des aperçus d'essai, gardées toutes prêtes (étude lot 4, G5).
+# Au-delà du plafond, les moins récemment servies sont effacées (elles se
+# refont à la demande). « none » ou 0 = pas de plafond.
+FILIGRANE_CACHE_DIR = os.path.join(TRANSLATIONS_DIR, "_filigranes")
+# Mo ; `none` ou 0 = aucune limite. Une valeur mal écrite arrête le démarrage :
+# l'ignorer laisserait le cache grossir sans borne, sans que personne le sache.
+_filig_max = (os.getenv("FILIGRANE_CACHE_MAX_MO") or "300").strip().lower()
+if _filig_max != "none" and not _filig_max.isdigit():
+    raise RuntimeError(f"FILIGRANE_CACHE_MAX_MO={_filig_max!r} : un nombre de Mo (ou none).")
+FILIGRANE_CACHE_MAX_BYTES: int | None = (None if _filig_max == "none"
+                                         else (int(_filig_max) * 1024 * 1024) or None)
+# Aperçus entiers assemblés depuis les pages (mémoire du processus) : total en
+# Mo des assemblages gardés. Le nombre seul (8) laissait 8 partiels de plusieurs
+# dizaines de Mo en mémoire. `none` ou 0 = aucune limite de taille.
+_assembles_max = (os.getenv("APERCU_ASSEMBLES_MAX_MO") or "64").strip().lower()
+if _assembles_max != "none" and not _assembles_max.isdigit():
+    raise RuntimeError(f"APERCU_ASSEMBLES_MAX_MO={_assembles_max!r} : un nombre de Mo (ou none).")
+APERCU_ASSEMBLES_MAX_BYTES: int | None = (None if _assembles_max == "none"
+                                          else (int(_assembles_max) * 1024 * 1024) or None)
 # Une traduction que plus aucun Document ne cite est effacée au démarrage passé
 # ce délai : le temps qu'une relance après échec reprenne les pages déjà
 # traduites (et payées en appels IA) au lieu de tout refaire.
@@ -194,6 +213,67 @@ MEMOIRE_SOCLE_MO = max(0, int(os.getenv("MEMOIRE_SOCLE_MO", "300")))
 _seuil_file = (os.getenv("FILE_ATTENTE_SEUIL_MIN") or "15").strip().lower()
 FILE_ATTENTE_SEUIL_MIN: int | None = (int(_seuil_file) or None) if _seuil_file.isdigit() else None
 FILE_ATTENTE_DUREE_DEFAUT_S = max(1, int(os.getenv("FILE_ATTENTE_DUREE_DEFAUT_S", "150")))
+# Admission bornée : au-delà de ce nombre de travaux EN ATTENTE (tous comptes),
+# ou de ce nombre par compte, une nouvelle traduction est refusée (503 +
+# Retry-After) AVANT tout débit. none/0 = aucune limite.
+_attente_max = (os.getenv("FILE_ATTENTE_MAX") or "20").strip().lower()
+FILE_ATTENTE_MAX: int | None = (int(_attente_max) or None) if _attente_max.isdigit() else None
+_attente_compte = (os.getenv("FILE_ATTENTE_MAX_PAR_COMPTE") or "3").strip().lower()
+FILE_ATTENTE_MAX_PAR_COMPTE: int | None = (int(_attente_compte) or None) if _attente_compte.isdigit() else None
+# Compartiments (voir services/memoire.py) : nombre de travaux lourds hors
+# traduction menés en même temps. « rendus » = reconstruction d'un document
+# traduit (téléchargement, aperçu, rendu de fond) ; « rasterisation » = pages
+# filigranées des comptes d'essai. none/0 = aucune limite.
+_rendus_max = (os.getenv("COMPARTIMENT_RENDUS_MAX") or "2").strip().lower()
+COMPARTIMENT_RENDUS_MAX: int | None = (int(_rendus_max) or None) if _rendus_max.isdigit() else None
+_raster_max = (os.getenv("COMPARTIMENT_RASTER_MAX") or "2").strip().lower()
+COMPARTIMENT_RASTER_MAX: int | None = (int(_raster_max) or None) if _raster_max.isdigit() else None
+# File des conversions LibreOffice en attente : au-delà, une conversion
+# « préparée à l'avance » (après un envoi) est ignorée et se refera à la
+# demande. none/0 = aucune limite.
+_lo_max = (os.getenv("LIBREOFFICE_FILE_MAX") or "20").strip().lower()
+LIBREOFFICE_FILE_MAX: int | None = (int(_lo_max) or None) if _lo_max.isdigit() else None
+# Rendus de FOND (aucun écran n'attend) en attente d'une place : au-delà, le plus
+# ancien est écarté (il se refera à la demande). none/0 = aucune limite.
+_fond_max = (os.getenv("RENDUS_FOND_ATTENTE_MAX") or "8").strip().lower()
+RENDUS_FOND_ATTENTE_MAX: int | None = (int(_fond_max) or None) if _fond_max.isdigit() else None
+# Limites de débit par compte (sinon par adresse IP), au format slowapi
+# (« 10/minute »). Vide ou « none » = aucune limite. Au-delà : 429 + Retry-After.
+# Une valeur mal écrite arrête le démarrage : sinon slowapi l'ignorait en
+# silence et la route restait sans limite.
+def _limite(nom: str) -> str | None:
+    v = (os.getenv(nom) or "").strip()
+    if v.lower() in ("", "none", "0"):
+        return None
+    try:
+        from limits import parse_many
+    except ImportError:  # slowapi absent : aucune limite ne s'applique de toute façon
+        return v
+    try:
+        parse_many(v)
+    except ValueError:
+        raise RuntimeError(f"{nom}={v!r} : format attendu « 10/minute » (ou none).") from None
+    return v
+LIMITE_ENVOI = _limite("LIMITE_ENVOI")              # /upload et /upload/document
+LIMITE_APERCU_PDF = _limite("LIMITE_APERCU_PDF")    # /preview/pdf et /translate/analyse
+LIMITE_TRADUCTION = _limite("LIMITE_TRADUCTION")    # /translate (y compris l'envoi direct)
+LIMITE_SUIVI = _limite("LIMITE_SUIVI")              # /partial, /result et pages d'aperçu
+LIMITE_DOCUMENTS = _limite("LIMITE_DOCUMENTS")      # téléchargement, original, aperçu, images
+# Budget des lectures de fichiers reçus (aperçu, analyse, traduction) : mémoire
+# totale (Mo) que les lectures simultanées peuvent retenir. Vide/none/0 = aucune
+# limite (seule la mémoire mesurée du conteneur borne alors). Une lecture qui
+# n'entre pas attend au plus LECTURES_ATTENTE_MAX_S secondes, puis 503.
+_lect_max = (os.getenv("LECTURES_MAX_MO") or "").strip().lower()
+LECTURES_MAX_MO: int | None = (int(_lect_max) or None) if _lect_max.isdigit() else None
+_lect_att = (os.getenv("LECTURES_ATTENTE_MAX_S") or "30").strip()
+LECTURES_ATTENTE_MAX_S: float = float(_lect_att) if _lect_att.replace(".", "", 1).isdigit() else 30.0
+# Mémoire estimée retenue par un travail des compartiments (voir services/memoire.py).
+MEMOIRE_RENDU_MO = max(1, int(os.getenv("MEMOIRE_RENDU_MO", "200")))
+MEMOIRE_RASTER_MO = max(1, int(os.getenv("MEMOIRE_RASTER_MO", "100")))
+# Attente maximale, en secondes, de la mémoire par la détection d'une image :
+# au-delà, la page échoue proprement au lieu d'attendre sans fin. none/0 = aucune limite.
+_ocr_mem = (os.getenv("OCR_ATTENTE_MEMOIRE_MAX_S") or "120").strip().lower()
+OCR_ATTENTE_MEMOIRE_MAX_S: int | None = (int(_ocr_mem) or None) if _ocr_mem.isdigit() else None
 # Temps accordé à la lecture d'UNE page (le délai ne court qu'une fois le tour
 # obtenu au guichet).
 OCR_DELAI_PAGE_S = max(5, int(os.getenv("OCR_DELAI_PAGE_S", "90")))

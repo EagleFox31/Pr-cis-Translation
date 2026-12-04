@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ChoixPage, PageIllisible, PagesIllisibles, ResultatChoix } from './useDocumentLibrary';
+import { ErreurLecture } from './useDocumentLibrary';
+import { useSondage } from './useSondage';
+import { estSature, issueDe, type IssueSondage } from '../services/sondage';
 
 const RELANCE_MS = 3000;
 const VIDE: PagesIllisibles = { pages: [], en_cours: [] };
@@ -96,13 +99,25 @@ export function usePagesIllisibles(
   // - une lecture « traduire quand même » relancée après coup ;
   // - une liste encore provisoire alors que la traduction est finie (le
   //   serveur n'a pas encore enregistré le document traduit).
+  // Rythme de `useSondage` : rien quand l'onglet est caché, espacé après un
+  // refus, `Retry-After` respecté (lot 5, M7).
   const suivre = etat.en_cours.length > 0 || (!!etat.provisoire && !enTraduction);
-  useEffect(() => {
-    if (!suivre || !docId) return;
-    let alive = true;
-    const id = window.setInterval(() => relire(docId, () => alive), RELANCE_MS);
-    return () => { alive = false; window.clearInterval(id); };
-  }, [suivre, docId, relire]);
+  const tour = useCallback(async (): Promise<IssueSondage> => {
+    if (!docId) return { etat: 'ok' };
+    const v = version.current;
+    try {
+      const e = await load(docId);
+      if (v === version.current) appliquer(e);
+      return { etat: 'ok' };
+    } catch (err) {
+      // Un refus « revenez plus tard » espace le suivi ; il ne dit pas que la
+      // traduction a fini en erreur, la liste provisoire reste.
+      const sature = err instanceof ErreurLecture && estSature(err.status);
+      if (!sature && v === version.current && etatRef.current.provisoire) poser(VIDE);
+      return err instanceof ErreurLecture ? issueDe(err.status, false, err.retryAfter) : { etat: 'echec' };
+    }
+  }, [docId, load, appliquer, poser]);
+  useSondage(suivre && !!docId, RELANCE_MS, tour);
 
   const choisir = useCallback(async (pages: number[], choix: ChoixPage): Promise<boolean> => {
     if (!docId || pages.length === 0) return false;

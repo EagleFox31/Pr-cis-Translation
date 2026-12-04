@@ -32,6 +32,11 @@ export interface RowMenuConfirmation {
   question: string;
   confirmLabel: string;
   cancelLabel: string;
+  /** Montre aussi la question dans le menu (sinon seuls les lecteurs d'écran la lisent). */
+  afficherQuestion?: boolean;
+  /** Entrée qui reçoit le focus à l'ouverture de la confirmation : `confirmer`
+   *  (défaut) ou `annuler` (action lourde : le geste par défaut est de ne rien faire). */
+  focusSur?: 'confirmer' | 'annuler';
 }
 
 export type RowMenuEntry =
@@ -42,6 +47,8 @@ export type RowMenuEntry =
     apres?: RowMenuApres;
     /** Demande une confirmation avant `onSelect`. */
     confirmation?: RowMenuConfirmation;
+    /** Action déjà en cours sur le document : l'entrée reste lisible mais grisée. */
+    disabled?: boolean;
   }
   | { key: string; separator: true };
 
@@ -83,14 +90,17 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
   }, []);
 
   const items = () => Array.from(
-    menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+    menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? []);
 
   // Focus sur la première entrée à l'ouverture et à chaque changement d'état ;
   // en revenant de la confirmation, sur l'entrée qui l'avait demandée.
   useEffect(() => {
     if (!ouvert) return;
     const liste = items();
-    if (confirmant) { liste[0]?.focus(); return; }
+    if (confirmant) {
+      (confirmant.confirmation?.focusSur === 'annuler' ? liste[1] : liste[0])?.focus();
+      return;
+    }
     const cible = retour.current
       ? liste.find(b => b.dataset.cle === retour.current)
       : undefined;
@@ -204,6 +214,11 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
           onKeyDown={surTouche}>
           {confirmant?.confirmation ? (
             <>
+              {confirmant.confirmation.afficherQuestion && (
+                <li role="presentation" aria-hidden="true" className="menu-question">
+                  {confirmant.confirmation.question}
+                </li>
+              )}
               <li role="none">
                 <button type="button" role="menuitem" className="danger" data-cle="confirmer"
                   aria-describedby={idQuestion}
@@ -224,6 +239,7 @@ export default function RowMenu({ label, entries, buttonClassName = '', iconSize
             <li key={entree.key} role="none">
               <button type="button" role="menuitem" data-cle={entree.key}
                 className={entree.danger ? 'danger' : undefined}
+                disabled={entree.disabled} aria-disabled={entree.disabled || undefined}
                 onClick={() => choisir(entree)}>
                 {entree.icon}
                 {entree.label}
