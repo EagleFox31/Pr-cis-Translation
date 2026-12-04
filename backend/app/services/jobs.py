@@ -395,17 +395,9 @@ class JobManager:
         barre à 100 %, et la sauter laisserait un document terminé affiché à
         97 %.
         """
-        with self._lock:
-            job = self._jobs.get(job_id)
-            doc_id = job.get("document_id") if job else None
-            if not doc_id:
-                return
-            derniere = total is not None and done >= total
-            if not derniere:
-                precedent = job.get("_progress_at", 0.0)
-                if time.time() - precedent < PROGRESS_EVERY_S:
-                    return
-            job["_progress_at"] = time.time()
+        doc_id = self._a_consigner(job_id, total is not None and done >= total)
+        if not doc_id:
+            return
 
         async def _maj(db):
             from app.models import Document
@@ -416,6 +408,44 @@ class JobManager:
             if total and not doc.page_count:
                 doc.page_count = total
 
+        self._consigner(_maj, doc_id, done)
+
+    def sync_fraction(self, job_id: str, fait: int, total: int) -> None:
+        """Avancement d'un moteur qui ne compte pas les pages (Word : lots de
+        phrases), converti en pages estimées : `page_count × fait / total`.
+
+        Sans risque pour la facture : à l'arrêt, `pages_done` est recalculé
+        sur le disque (`pages_faites_du_document`)."""
+        if total <= 0:
+            return
+        doc_id = self._a_consigner(job_id, fait >= total)
+        if not doc_id:
+            return
+
+        async def _maj(db):
+            from app.models import Document
+            doc = await db.get(Document, doc_id)
+            if doc is None or not doc.page_count:
+                return
+            doc.pages_done = min(doc.page_count, doc.page_count * fait // total)
+
+        self._consigner(_maj, doc_id, fait)
+
+    def _a_consigner(self, job_id: str, derniere: bool) -> str | None:
+        """Document à mettre à jour, ou None si l'écriture est sautée."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            doc_id = job.get("document_id") if job else None
+            if not doc_id:
+                return None
+            if not derniere:
+                precedent = job.get("_progress_at", 0.0)
+                if time.time() - precedent < PROGRESS_EVERY_S:
+                    return None
+            job["_progress_at"] = time.time()
+        return doc_id
+
+    def _consigner(self, _maj, doc_id: str, done: int) -> None:
         try:
             _dans_une_boucle_jetable(_maj)
         except Exception as e:
