@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { authHeader, accessToken, refreshAccessToken } from '../services/api';
 import { postAvecFichier } from '../services/depot';
 import i18n from '../i18n';
+import { messageServeur } from '../lib/erreurServeur';
 import { deviceHeaders } from '../lib/device';
 import { phrasesAvis, TYPES_AVIS } from '../lib/avis';
 
@@ -12,6 +13,32 @@ const API_KEY = import.meta.env.VITE_API_KEY || '';
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 /** Reconnexions du flux d'événements avant de déclarer la connexion perdue. */
 const MAX_RECONNEXIONS = 5;
+/** Refus de débit (429) tolérés sur une lecture de suivi avant de rendre la réponse. */
+const ESSAIS_SUIVI = 5;
+
+/**
+ * GET de suivi (`/partial`, `/result`) qui patiente quand le serveur demande
+ * de ralentir : le délai `Retry-After` écoulé, la même lecture repart. Sans
+ * ça, un 429 sur le dernier partiel laissait l'aperçu en retard d'une page,
+ * et un 429 sur `/result` faisait passer une traduction réussie pour un échec.
+ */
+async function lireSuivi(url: string, signal: AbortSignal): Promise<Response> {
+  const lire = () => fetch(url, { headers: { 'X-API-Key': API_KEY, ...authHeader() }, signal });
+  let res = await lire();
+  for (let essai = 0; res.status === 429 && essai < ESSAIS_SUIVI; essai++) {
+    const secondes = Math.min(30, Math.max(1, Number(res.headers.get('Retry-After')) || 2));
+    // L'attente cède à l'abandon du suivi (nouvelle traduction, retour) : sans
+    // ça, la lecture d'un job quitté repartait jusqu'à 2 min 30 plus tard.
+    await new Promise<void>((ok, ko) => {
+      const minuteur = setTimeout(() => { signal.removeEventListener('abort', abandon); ok(); }, secondes * 1000);
+      const abandon = () => { clearTimeout(minuteur); ko(new DOMException('abandon', 'AbortError')); };
+      if (signal.aborted) abandon();
+      else signal.addEventListener('abort', abandon, { once: true });
+    });
+    res = await lire();
+  }
+  return res;
+}
 
 export type StopMode = 'pause' | 'cancel';
 
@@ -122,6 +149,8 @@ export function useStreamingTranslation(deviceSignals = true) {
   const esRef = useRef<EventSource | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const jobIdRef = useRef<string | null>(null);
+  /** Abandonne les lectures de suivi (`/partial`, `/result`) du job quitté. */
+  const suiviRef = useRef(new AbortController());
   // Évite les fetch de partiel concurrents (une page peut terminer pendant
   // qu'on télécharge encore le partiel de la précédente).
   const fetchingRef = useRef(false);
@@ -154,6 +183,7 @@ export function useStreamingTranslation(deviceSignals = true) {
 
   const fetchPartial = useCallback(async () => {
     const jobId = jobIdRef.current;
+    const signal = suiviRef.current.signal;
     if (!jobId) return;
     if (fetchingRef.current) {
       pendingFetchRef.current = true;      // coalescer : on refera après
@@ -172,10 +202,8 @@ export function useStreamingTranslation(deviceSignals = true) {
       if (st === 'copied') copied[n] = true;
     }
     try {
-      const res = await fetch(`${API_BASE}/api/translate/partial/${jobId}`, {
-        headers: { 'X-API-Key': API_KEY, ...authHeader() },
-      });
-      if (res.status === 200) {
+      const res = await lireSuivi(`${API_BASE}/api/translate/partial/${jobId}`, signal);
+      if (res.status === 200 && jobIdRef.current === jobId) {
         // PPTX : le serveur DIT quelles pages ce fichier montre traduites.
         // On ne devine plus d'après les événements (un lot échoué laissait une
         // diapositive « terminée » encore en langue source). Les diapositives
@@ -187,6 +215,8 @@ export function useStreamingTranslation(deviceSignals = true) {
           for (const p of header.split(',')) exact[Number(p)] = true;
         }
         const blob = await res.blob();
+        // Job remplacé pendant la lecture : ce partiel n'est pas le sien.
+        if (jobIdRef.current !== jobId) return;
         lastPartialRef.current = blob;   // repli si /result est refusé (essai)
         setState((s) => ({
           ...s,
@@ -195,12 +225,17 @@ export function useStreamingTranslation(deviceSignals = true) {
         }));
       }
     } catch {
-      // Le partiel peut être momentanément indisponible (réécriture atomique).
+      // Le partiel peut être momentanément indisponible (réécriture atomique),
+      // ou le suivi abandonné.
     } finally {
-      fetchingRef.current = false;
-      if (pendingFetchRef.current) {
-        pendingFetchRef.current = false;
-        fetchPartial();
+      // `start` a déjà remis le verrou à zéro pour le job suivant : le relâcher
+      // ici laisserait deux lectures de partiel tourner en parallèle.
+      if (jobIdRef.current === jobId) {
+        fetchingRef.current = false;
+        if (pendingFetchRef.current) {
+          pendingFetchRef.current = false;
+          fetchPartial();
+        }
       }
     }
   }, []);
@@ -239,6 +274,9 @@ export function useStreamingTranslation(deviceSignals = true) {
         // mauvais document sans que rien ne signale l'erreur.
         lastPartialRef.current = null;
         jobIdRef.current = null;
+        suiviRef.current.abort();
+        suiviRef.current = new AbortController();
+        const suivi = suiviRef.current;
         fetchingRef.current = false;
         pendingFetchRef.current = false;
         statusesRef.current = {};
@@ -279,8 +317,11 @@ export function useStreamingTranslation(deviceSignals = true) {
             // Pages offertes refusées par l'anti-abus : même issue qu'un manque
             // de crédits (achat), avec son propre message.
             const deviceLimit = err.reason === 'free_limit_device';
+            const minutes = Math.max(1, Math.ceil(Number(startRes.headers.get('Retry-After') || 60) / 60));
             const detail = err.reason === 'beta_inactive' ? t('beta.inactive_error')
               : deviceLimit ? t('story.free_limit_device')
+              : err.detail === 'service_sature' ? t('story.service_busy', { minutes })
+              : err.detail === 'trop_de_requetes' ? t('story.rate_limited', { minutes })
               : err.detail === 'stockage_requis' ? t('library.storage_required')
               : betaError ? t('beta.translation_error') : err.detail || err.error || t('story.error_default');
             const is402 = startRes.status === 402;
@@ -323,18 +364,22 @@ export function useStreamingTranslation(deviceSignals = true) {
           onAccepted?.();
 
           // Une coupure du flux (veille, réseau, jeton expiré) n'arrête PAS le
-          // travail côté serveur : les événements restent dans sa file. On se
-          // reconnecte donc avant de conclure à l'échec — sinon l'indicateur
+          // travail côté serveur : les événements restent dans son journal. On
+          // se reconnecte donc avant de conclure à l'échec — sinon l'indicateur
           // disparaissait et l'aperçu se figeait sur une traduction en cours.
           let tentatives = 0;
           let fini = false;          // done/error reçu : plus de reconnexion
+          // Numéro du dernier événement reçu : la reconnexion demande la suite
+          // (`depuis`), sans rejouer les pages déjà traitées.
+          let dernierRecu = 0;
 
           const ouvrir = () => {
             // Le JWT passe en query : EventSource ne porte pas de header, et le
-            // backend n'accepte plus un flux anonyme (la file d'événements est à
-            // consommateur unique — un tiers la viderait).
+            // backend n'accepte pas un flux anonyme (il dévoilerait le nom du
+            // fichier et l'avancement d'autrui).
             const es = new EventSource(
-              `${API_BASE}/api/translate/events/${job_id}?token=${encodeURIComponent(accessToken() ?? '')}`,
+              `${API_BASE}/api/translate/events/${job_id}?token=${encodeURIComponent(accessToken() ?? '')}`
+              + `&depuis=${dernierRecu}`,
             );
             esRef.current = es;
             // Reconnecté : rattraper l'aperçu produit pendant la coupure.
@@ -343,6 +388,8 @@ export function useStreamingTranslation(deviceSignals = true) {
             es.onmessage = async (e) => {
               if (!e.data || e.data.startsWith(':')) return;
               tentatives = 0;
+              const numero = Number(e.lastEventId);
+              if (numero > dernierRecu) dernierRecu = numero;
               let msg: Record<string, unknown>;
               try { msg = JSON.parse(e.data); } catch { return; }
               const type = msg.type as string;
@@ -414,9 +461,7 @@ export function useStreamingTranslation(deviceSignals = true) {
                 es.close();
                 esRef.current = null;
                 try {
-                  const dlRes = await fetch(`${API_BASE}/api/translate/result/${job_id}`, {
-                    headers: { 'X-API-Key': API_KEY, ...authHeader() },
-                  });
+                  const dlRes = await lireSuivi(`${API_BASE}/api/translate/result/${job_id}`, suivi.signal);
                   const filename = (msg.filename as string) ||
                     file.name.replace(/\.[^/.]+$/, '') + '_TRADUIT.' + file.name.split('.').pop();
 
@@ -435,13 +480,14 @@ export function useStreamingTranslation(deviceSignals = true) {
                   if (dlRes.status === 402) {
                     let blob = lastPartialRef.current;
                     try {
-                      const pr = await fetch(`${API_BASE}/api/translate/partial/${job_id}`, {
-                        headers: { 'X-API-Key': API_KEY, ...authHeader() },
-                      });
+                      const pr = await lireSuivi(`${API_BASE}/api/translate/partial/${job_id}`, suivi.signal);
                       if (pr.status === 200) blob = await pr.blob();
                     } catch {
                       // réseau : on se rabat sur le dernier partiel connu
                     }
+                    // Suivi abandonné pendant la lecture (nouveau job, Retour) :
+                    // le partiel de ce job ne doit pas s'écrire dans le suivant.
+                    if (suivi.signal.aborted) { reject(new Error('stopped')); return; }
                     if (blob) {
                       // Partiel complet côté serveur : toutes les pages terminées
                       // y sont, sauf celles dont la greffe a échoué.
@@ -456,7 +502,7 @@ export function useStreamingTranslation(deviceSignals = true) {
                   }
                   if (!dlRes.ok) {
                     const err = await dlRes.json().catch(() => ({}));
-                    throw new Error(err.detail || i18n.t('common.download_failed'));
+                    throw new Error(messageServeur(err, i18n.t('common.download_failed')));
                   }
                   const blob = await dlRes.blob();
                   setState((s) => {
@@ -467,6 +513,12 @@ export function useStreamingTranslation(deviceSignals = true) {
                   });
                   resolve({ blob, filename });
                 } catch (dlErr) {
+                  // Suivi abandonné (nouvelle traduction, retour) : l'écran
+                  // appartient déjà à un autre job, rien à y écrire.
+                  if (suivi.signal.aborted) {
+                    reject(new Error('stopped'));
+                    return;
+                  }
                   const m = dlErr instanceof Error ? dlErr.message : t('story.error_translation_failed');
                   setState((s) => ({ ...s, isTranslating: false, error: m }));
                   reject(new Error(m));
@@ -486,6 +538,10 @@ export function useStreamingTranslation(deviceSignals = true) {
                 es.close();
                 esRef.current = null;
                 await fetchPartial();
+                if (suivi.signal.aborted) {
+                  reject(new Error('stopped'));
+                  return;
+                }
                 // Les pages en vol sont abandonnées par le serveur : elles
                 // repassent « en attente », sans quoi leurs vignettes tournaient.
                 setState((s) => ({
@@ -543,6 +599,8 @@ export function useStreamingTranslation(deviceSignals = true) {
     if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     reconnectTimerRef.current = null;
     jobIdRef.current = null;
+    suiviRef.current.abort();
+    suiviRef.current = new AbortController();
     lastPartialRef.current = null;
     setState(EMPTY);
   }, []);

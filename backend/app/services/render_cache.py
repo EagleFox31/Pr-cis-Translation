@@ -19,12 +19,15 @@ ce rendu complet — on le jetait (fichier transitoire, GC 30 min).
 
 Ce module le conserve, sous une clé qui dit la vérité :
 
-    <translation>.render.<ENGINE_VERSION>.pdf   à côté de pages.json
+    <translation>.render.<version du moteur>.pdf   à côté de la traduction
+
+  (`v1.0.17` pour un PDF, `pptx-1.0.1` ou `docx-1.0.0` pour un document
+  Office : voir `version_rendu`)
 
 - **À côté de la traduction** : le magasin par empreinte gère déjà la vie et
   la purge de ce dossier — le rendu suit sa traduction, y compris à la
   suppression.
-- **`ENGINE_VERSION` dans le NOM** : un correctif de moteur rend le fichier
+- **La version du moteur dans le NOM** : un correctif de moteur rend le fichier
   simplement introuvable, jamais resservi périmé. C'est la leçon chèrement
   apprise du cache précédent (cf. pdf_engine_v2/version.py) : la sortie ne
   dépend pas que de l'entrée, elle dépend du code qui la produit.
@@ -36,8 +39,10 @@ lenteur, jamais en erreur.
 """
 from __future__ import annotations
 
+import glob
 import logging
 import os
+import re
 import sys
 import threading
 
@@ -50,16 +55,62 @@ if _REPO_ROOT not in sys.path:
 from engines.pdf import polices
 from engines.pdf.version import ENGINE_VERSION
 
+from app.services import memoire
+from app.services.file_libreoffice import ConversionAbandonnee, FileConversions
+
+# Priorité des conversions LibreOffice lancées en fond (aucun écran n'attend).
+A_L_AVANCE = FileConversions.A_L_AVANCE
+
 logger = logging.getLogger(__name__)
 
 
-def cache_path_for(translation_path: str) -> str:
-    return f"{translation_path}.render.{ENGINE_VERSION}.pdf"
+def version_rendu(ext: str) -> str:
+    """Version du moteur qui PRODUIT le rendu d'un document de ce format (M3).
+
+    Un PDF est rendu par le moteur PDF : son nom reste `v<version>`, celui de
+    toujours, pour qu'aucun rendu PDF déjà en cache ne soit perdu. Un PPTX ou un
+    DOCX est réinjecté par SON moteur puis converti par LibreOffice : le moteur
+    PDF n'y touche pas, sa mise à jour ne doit pas effacer ces rendus, et une
+    mise à jour du moteur PPTX doit, elle, les rendre introuvables.
+    """
+    if ext == "pdf":
+        return ENGINE_VERSION
+    import importlib
+    if not re.fullmatch(r"[a-z]+", ext or ""):
+        raise ValueError(f"Format de rendu inconnu : {ext!r}")
+    try:
+        module = importlib.import_module(f"engines.{ext}.version")
+    except ImportError as e:
+        raise ValueError(f"Format de rendu inconnu : {ext!r}") from e
+    return f"{ext}-{module.__version__}"
 
 
-def cache_valid(translation_path: str) -> str | None:
+def versions_rendu() -> dict[str, str]:
+    """Version de rendu courante de chaque format ayant un moteur versionné.
+
+    Un dossier de moteur au nom hors norme ou à la version illisible est
+    ignoré : il ne doit pas priver tout le ménage du démarrage. Ses rendus
+    éventuels, sans version reconnue, partent au balayage."""
+    import engines
+    racine = os.path.dirname(engines.__file__)
+    versions = {}
+    for f in sorted(os.listdir(racine)):
+        if not os.path.isfile(os.path.join(racine, f, "version.py")):
+            continue
+        try:
+            versions[f] = version_rendu(f)
+        except Exception as e:
+            logger.warning("Version de rendu illisible pour %s : %s", f, e)
+    return versions
+
+
+def cache_path_for(translation_path: str, ext: str) -> str:
+    return f"{translation_path}.render.{version_rendu(ext)}.pdf"
+
+
+def cache_valid(translation_path: str, ext: str) -> str | None:
     """Chemin du rendu en cache s'il est utilisable, sinon None."""
-    cp = cache_path_for(translation_path)
+    cp = cache_path_for(translation_path, ext)
     try:
         if (os.path.isfile(cp)
                 and os.path.getmtime(cp) >= os.path.getmtime(translation_path)):
@@ -82,7 +133,7 @@ def marque_polices() -> int:
 
 
 def store_render(data: bytes, translation_path: str, marque: int,
-                 mtime_source: float | None = None) -> None:
+                 mtime_source: float | None = None, *, ext: str) -> None:
     """Écrit le rendu ATOMIQUEMENT — un lecteur ne voit jamais un demi-PDF.
 
     `mtime_source` : mtime de la traduction relevé AVANT le rendu. Si un job
@@ -90,7 +141,7 @@ def store_render(data: bytes, translation_path: str, marque: int,
     pourtant plus récent qu'elle donc tenu pour valide : on ne le conserve pas.
 
     Un rendu fait réseau coupé (police « proche » faute d'identique) n'est pas
-    conservé : la clé ne porte que ENGINE_VERSION, il serait servi à vie. Le
+    conservé : la clé ne porte que la version du moteur, il serait servi à vie. Le
     suivant retentera le téléchargement."""
     if mtime_source is not None and mtime_de(translation_path) != mtime_source:
         logger.info("Rendu non mis en cache (traduction modifiée pendant le "
@@ -100,7 +151,7 @@ def store_render(data: bytes, translation_path: str, marque: int,
         logger.info("Rendu non mis en cache (polices dégradées) : %s",
                     translation_path)
         return
-    cp = cache_path_for(translation_path)
+    cp = cache_path_for(translation_path, ext)
     tmp = cp + ".tmp"
     try:
         with open(tmp, "wb") as f:
@@ -158,7 +209,7 @@ def ensure_background_build(original_path: str, translation_path: str,
     Le garde-fou `_building` évite qu'une navigation rapide (une requête par
     page) empile dix constructions du même document de 285 pages.
     """
-    cp = cache_path_for(translation_path)
+    cp = cache_path_for(translation_path, ext)
     with _building_lock:
         if cp in _building:
             return
@@ -171,16 +222,34 @@ def ensure_background_build(original_path: str, translation_path: str,
             # `documents.render_translation_bytes` — passer par l'attribut au
             # moment de l'appel respecte leur substitution.
             from app.api import documents as _app
-            with build_lock(translation_path):
-                if cache_valid(translation_path):
-                    return          # une requête l'a construit entre-temps
-                marque, avant = marque_polices(), mtime_de(translation_path)
-                data = _app.render_translation_bytes(
-                    original_path, translation_path, ext, target_lang)
-                if ext != "pdf":
-                    data = _app.convert_to_pdf_bytes(data, ext)
-                store_render(data, translation_path, marque, avant)
+            # Compartiment « rendus », en travail de FOND : après tout rendu
+            # qu'un écran attend, et le plus récemment demandé d'abord. La
+            # place se prend AVANT le verrou du document (même ordre que les
+            # routes : jamais une place attendue en tenant un verrou). Le
+            # nombre de rendus de fond en attente est borné : le plus ancien
+            # est écarté (`PlaceEcartee`), il se refera à la demande.
+            with memoire.rendus.place(fond=True):
+                # Le rendu a pu être construit pendant l'attente de la place :
+                # inutile alors d'attendre le verrou du document.
+                if cache_valid(translation_path, ext):
+                    return
+                with build_lock(translation_path):
+                    if cache_valid(translation_path, ext):
+                        return          # une requête l'a construit entre-temps
+                    marque, avant = marque_polices(), mtime_de(translation_path)
+                    data = _app.render_translation_bytes(
+                        original_path, translation_path, ext, target_lang)
+                    if ext != "pdf":
+                        # Priorité À L'AVANCE : aucun écran n'attend ce rendu,
+                        # il ne doit pas passer devant un aperçu urgent.
+                        data = _app.convert_to_pdf_bytes(
+                            data, ext, priorite=A_L_AVANCE)
+                    store_render(data, translation_path, marque, avant, ext=ext)
             logger.info("Rendu complet mis en cache (PDF) : %s", cp)
+        except memoire.PlaceEcartee:
+            logger.info("Rendu de fond abandonné (trop en attente) : %s", cp)
+        except ConversionAbandonnee as e:
+            logger.info("Rendu de fond abandonné (%s) : %s", e, cp)
         except Exception as e:
             logger.warning("Construction du rendu en cache échouée (%s) : %s",
                            cp, e)
@@ -198,10 +267,13 @@ def invalider(translation_path: str) -> None:
     d'écriture est écarté (`store_render` compare la date relevée avant)."""
     import time
     t = time.time()
-    try:
-        t = max(t, os.path.getmtime(cache_path_for(translation_path)) + 1)
-    except OSError:
-        pass
+    # Tous les rendus présents, quel que soit le moteur qui les a produits :
+    # l'invalidation ne dépend pas du format.
+    for cp in glob.glob(glob.escape(translation_path) + ".render.*.pdf"):
+        try:
+            t = max(t, os.path.getmtime(cp) + 1)
+        except OSError:
+            pass
     os.utime(translation_path, (t, t))
 
 
