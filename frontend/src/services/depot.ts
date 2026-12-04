@@ -65,8 +65,10 @@ async function creerDepotDocument(docId: string): Promise<string> {
   if (res.status === 401 && await refreshAccessToken()) res = await appel();
   // Refus de débit ou service saturé : le serveur demande d'attendre, pas de
   // renvoyer le fichier. Même patience que le dépôt d'un fichier choisi.
-  if (res.status === 429 || res.status === 503) {
-    res = await reessayerSiSature(appel, undefined, ESSAIS_APRES_REFUS);
+  for (let essai = 0; (res.status === 429 || res.status === 503) && essai < ESSAIS_APRES_REFUS; essai++) {
+    const secondes = Math.min(30, Math.max(1, Number(res.headers.get('Retry-After')) || 5));
+    await new Promise((r) => setTimeout(r, secondes * 1000));
+    res = await appel();
   }
   if (!res.ok) throw new ErreurDepotDocument(res.status);
   const id = ((await res.json()) as { upload_id?: string }).upload_id;

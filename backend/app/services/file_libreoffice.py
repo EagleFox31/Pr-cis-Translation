@@ -84,7 +84,7 @@ class FileConversions:
             try:
                 while True:
                     if demande.abandon is not None and demande.abandon():
-                        raise ConversionAbandonnee("fichier remplacé ou supprimé")
+                        raise ConversionAbandonnee("abandon demandé : fichier remplacé ou plus attendu")
                     if self._en_cours < self.simultanees and self._tete() is demande:
                         break
                     self._cond.wait(_VEILLE_S if demande.abandon else None)
@@ -113,7 +113,7 @@ class FileConversions:
             while True:
                 with self._cond:
                     if demande.abandon is not None and demande.abandon():
-                        raise ConversionAbandonnee("fichier remplacé ou supprimé")
+                        raise ConversionAbandonnee("abandon demandé : fichier remplacé ou plus attendu")
                     if self._en_cours < self.simultanees and self._tete() is demande:
                         self._attente.remove(demande)
                         self._en_cours += 1

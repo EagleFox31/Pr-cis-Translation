@@ -161,7 +161,7 @@ export function useStreamingTranslation(deviceSignals = true) {
     if (!docId) return null;
     return async () => {
       const res = await lireSuiviCommun(`${API_BASE}/api/documents/${docId}/preview`,
-        enTetesSuivi, undefined, { cache: 'no-store' });
+        enTetesSuivi, suiviRef.current.signal, { cache: 'no-store' });
       if (res.status !== 200) throw new Error(`Aperçu : ${res.status}`);
       return res.arrayBuffer();
     };

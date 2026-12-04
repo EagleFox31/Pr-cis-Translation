@@ -630,9 +630,11 @@ _conversions_mutex = threading.Lock()
 _PAUSE_APRES_ECHEC = 60.0
 # Dernier sondage de la fiche, par empreinte. Une conversion de fond qui attend
 # encore son tour est abandonnée quand plus aucun lecteur ne la sonde depuis
-# ce délai (le lecteur sonde toutes les 2 s) : deck quitté, rien à préparer.
+# ce délai : deck quitté, rien à préparer. Le lecteur sonde toutes les 2 s,
+# mais peut se taire jusqu'à 30 s (attente `Retry-After` d'un 429) : le délai
+# dépasse cette attente.
 _sondages: dict[str, float] = {}
-_ABANDON_SANS_SONDAGE_S = 10.0
+_ABANDON_SANS_SONDAGE_S = 45.0
 
 
 def dossier_pages(file_hash: str) -> str:
@@ -797,10 +799,15 @@ def fiche_par_empreinte(file_hash: str, lire, relire=None) -> dict | None:
     versions = versions_pages(dossier_pages(file_hash))
     pretes = sorted(int(n) for n in versions if 1 <= int(n) <= total)
     if len(pretes) < total:
+        maintenant = time.monotonic()
         with _conversions_mutex:
             if len(_sondages) > 256:
-                _sondages.clear()
-            _sondages[file_hash] = time.monotonic()
+                # Seules les entrées muettes partent : vider tout ferait
+                # abandonner des conversions dont le lecteur sonde encore.
+                for h in [h for h, t in _sondages.items()
+                          if maintenant - t > _ABANDON_SANS_SONDAGE_S]:
+                    del _sondages[h]
+            _sondages[file_hash] = maintenant
         if _a_lancer(file_hash):
             if relire is None:
                 relire = (lambda: contenu) if contenu is not None else lire
@@ -872,17 +879,21 @@ def taille_a_lire(chemin: str) -> int | None:
     return st.st_size
 
 
-async def fiche_du_chemin_bornee(chemin: str) -> dict | None:
+async def fiche_du_chemin_bornee(chemin: str, avant_attente: Callable | None = None) -> dict | None:
     """`fiche_du_chemin` pour une route : la lecture de la première fiche
     (jusqu'à 100 Mo) passe par le budget des lectures (`memoire.lectures`),
-    comme toute lecture de fichier reçu. Lève `memoire.SaturationLecture`
-    (→ 503) ou OSError (fichier disparu)."""
+    comme toute lecture de fichier reçu. `avant_attente` : rend ce que la
+    requête tient pendant l'attente (connexion à la base). Lève
+    `memoire.SaturationLecture` (→ 503) ou OSError (fichier disparu).
+
+    Place = taille brute (×1), pas `besoin_lecture` (×4 pour un PPTX) : la
+    fiche garde les octets lus et ne décompresse que `presentation.xml`."""
     from starlette.concurrency import run_in_threadpool
     from app.services import memoire
     taille = await run_in_threadpool(taille_a_lire, chemin)
     if taille is None:
         return await run_in_threadpool(fiche_du_chemin, chemin)
-    rendre = await memoire.lectures.prendre(taille)
+    rendre = await memoire.lectures.prendre(taille, avant_attente)
     try:
         return await run_in_threadpool(fiche_du_chemin, chemin)
     finally:

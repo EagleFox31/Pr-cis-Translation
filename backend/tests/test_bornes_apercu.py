@@ -146,6 +146,10 @@ def test_filigrane_a_refaire():
     with open(page, "wb") as f:
         f.write(b"%PDF")
     ok("FILIGRANE  absent : à refaire", _filigrane_a_refaire(page))
+    from app.api.translate import _A_RASTERISER, _lire_page_servie
+    ok("FILIGRANE  lecture sans place : rend la main au lieu de rastériser",
+       _lire_page_servie(page, True, False) is _A_RASTERISER)
+    ok("FILIGRANE  page en clair : lue telle quelle", _lire_page_servie(page, False, False) == b"%PDF")
     wm = os.path.join(dossier, "1.wm.pdf")
     with open(wm, "wb") as f:
         f.write(b"%PDF")

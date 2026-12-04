@@ -730,7 +730,7 @@ async def _original_stocke(doc_id: str, user: User, db: AsyncSession) -> tuple[s
     return doc.original_path, os.path.splitext(doc.original_name)[1].lstrip(".").lower()
 
 
-async def _fiche_du_fichier(chemin: str, ext: str) -> dict:
+async def _fiche_du_fichier(chemin: str, ext: str, avant_attente=None) -> dict:
     """Le fichier n'est lu qu'à la première fiche (sous le budget des
     lectures) et par la conversion : l'empreinte est gardée par (chemin, date,
     taille), le format du deck par empreinte."""
@@ -738,7 +738,7 @@ async def _fiche_du_fichier(chemin: str, ext: str) -> dict:
     if ext != "pptx":
         return {"entier": True}
     try:
-        fiche = await fiche_du_chemin_bornee(chemin)
+        fiche = await fiche_du_chemin_bornee(chemin, avant_attente)
     except OSError:   # effacé entre la vérification et la lecture
         raise HTTPException(status_code=404, detail="Original introuvable.")
     except memoire.SaturationLecture as e:
@@ -756,7 +756,8 @@ async def original_pages(doc_id: str, request: Request, user: User = Depends(req
     (40 à 110 s). Lance la conversion en arrière-plan. `{"entier": true}` :
     document servi d'un bloc par `/original?as=pdf`."""
     chemin, ext = await _original_stocke(doc_id, user, db)
-    fiche = await _fiche_du_fichier(chemin, ext)
+    # La connexion à la base est rendue si la lecture doit attendre sa place.
+    fiche = await _fiche_du_fichier(chemin, ext, db.commit)
     return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
 
 

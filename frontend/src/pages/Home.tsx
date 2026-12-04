@@ -455,7 +455,8 @@ export default function Home() {
         // Serveur qui demande d'attendre (429, 503) même après les essais :
         // l'original est toujours là, il ne faut pas demander de le renvoyer.
         if (err instanceof ErreurDepotDocument && err.sature) {
-          showToast('error', t('story.retry_unavailable_title'), t('server_errors.rate_limited'));
+          showToast('error', t('story.retry_unavailable_title'),
+            t(err.statut === 503 ? 'server_errors.service_busy' : 'server_errors.rate_limited'));
           return false;
         }
         // Original absent du serveur (404, 410) ou dépôt impossible : le

@@ -1591,10 +1591,15 @@ def _filigrane_a_refaire(chemin: str) -> bool:
         return True
 
 
-def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
+_A_RASTERISER = object()
+
+
+def _lire_page_servie(chemin: str, filigrane: bool,
+                      rasteriser: bool = True) -> "bytes | None | object":
     """Octets de la page à servir ; None si elle n'existe pas. Filigranée : on
     sert `{n}.wm.pdf`, rastérisé au besoin (absent, ou plus ancien que la page).
-    Bloquant : à appeler via `run_in_threadpool`."""
+    `rasteriser=False` : rend `_A_RASTERISER` au lieu de rastériser (l'appelant
+    prend d'abord sa place de rastérisation). Bloquant : via `run_in_threadpool`."""
     from app.services.progressive_preview import ecrire_atomiquement
     if not os.path.isfile(chemin):
         return None
@@ -1603,6 +1608,8 @@ def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
             return f.read()
     filigranee = chemin[:-len(".pdf")] + ".wm.pdf"
     if _filigrane_a_refaire(chemin):
+        if not rasteriser:
+            return _A_RASTERISER
         with open(chemin, "rb") as f:
             brut = f.read()
         # Le fichier .wm.pdf du travail est lui-même le cache : pas de
@@ -1628,14 +1635,13 @@ async def translation_partial_page(job_id: str, n: int, request: Request,
     filigrane, cibles = await _filigrane_du_job(job, current_user, db)
     a_filigraner = n in _page_filigranee([n], filigrane, cibles)
     chemin = os.path.join(dossier, f"{n}.pdf")
-    if a_filigraner and await run_in_threadpool(_filigrane_a_refaire, chemin):
+    data = await run_in_threadpool(_lire_page_servie, chemin, a_filigraner, False)
+    if data is _A_RASTERISER:
         # Rastérisation à faire : place prise avant le thread, comme tout
         # filigrane (sinon le défilement d'un gros deck, voisines préchargées,
         # rastérise en parallèle hors du plafond MEMOIRE_RASTER_MO).
         async with memoire.rasterisation.place_async():
             data = await run_in_threadpool(_lire_page_servie, chemin, True)
-    else:
-        data = await run_in_threadpool(_lire_page_servie, chemin, a_filigraner)
     if data is None:
         raise HTTPException(status_code=404, detail="Page introuvable.")
     return await reponse_page_pdf(request, data)

@@ -1,6 +1,16 @@
 import { chargerPdfjs } from './pdfjs';
 import { lireSuivi } from './lireSuivi';
 
+/** Arrêt des lectures en cours d'un aperçu, partagé par ses versions
+ *  successives (même cache) : `detruire()` fait céder les attentes
+ *  `Retry-After`, sinon un deck quitté redemandait ses pages bien plus tard. */
+const arrets = new WeakMap<object, AbortController>();
+function arretDe(cache: object): AbortController {
+  let arret = arrets.get(cache);
+  if (!arret) { arret = new AbortController(); arrets.set(cache, arret); }
+  return arret;
+}
+
 /** Fiche d'un aperçu découpé en pages (`GET …/partial/{job}/pages`). */
 export interface FichePages {
   total: number;
@@ -163,7 +173,7 @@ export class ApercuPages extends Blob {
     return this.memoriser(this.cle(n), async () => {
       // Revalidée à chaque ouverture : 304 si la page n'a pas changé.
       // 429 : on attend le délai annoncé au lieu d'afficher une page en erreur.
-      const res = await lireSuivi(this.url(n), this.enTetes, undefined, { cache: 'no-cache' });
+      const res = await lireSuivi(this.url(n), this.enTetes, arretDe(this.cache).signal, { cache: 'no-cache' });
       if (res.status === 404 && secours) return this.depuisSecours(n, secours);
       if (!res.ok) throw new Error(`Page ${n} : ${res.status}`);
       const [buf, pdfjsLib] = await Promise.all([res.arrayBuffer(), chargerPdfjs()]);
@@ -202,6 +212,8 @@ export class ApercuPages extends Blob {
       }).catch(() => { /* déjà fermé ou jamais ouvert */ });
     }
     this.cache.clear();
+    arrets.get(this.cache)?.abort();
+    arrets.delete(this.cache);
   }
 }
 
