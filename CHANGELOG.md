@@ -8,6 +8,13 @@ leurs propres numéros internes.
 
 Rubriques : `Ajouté`, `Modifié`, `Corrigé`, `Retiré`, `Sécurité`.
 
+## [1.13.1](https://github.com/EagleFox31/Pr-cis-Translation/compare/v1.13.0...v1.13.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **ci:** reconcile required outcomes in existing terminal job ([#118](https://github.com/EagleFox31/Pr-cis-Translation/issues/118)) ([10600a7](https://github.com/EagleFox31/Pr-cis-Translation/commit/10600a7810eb9805610aeb43a7d849dbd04d6a95))
+
 ## [1.13.0](https://github.com/EagleFox31/Pr-cis-Translation/compare/v1.12.1...v1.13.0) (2026-11-26)
 
 
