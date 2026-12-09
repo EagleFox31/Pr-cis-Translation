@@ -321,36 +321,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Enforce real CI results
-        env:
-          SEO: ${{ needs.seo.result }}
-          IMPACT: ${{ needs.impact.result }}
-          PYTHON: ${{ needs.python.result }}
-          FRONTEND: ${{ needs.frontend.result }}
-          IAC: ${{ needs.iac.result }}
-          STAGING: ${{ needs.production-deploy.result }}
-        run: |
-          if [[ "$SEO" != success ]]; then
-            echo "::error::Search discovery contract failed: $SEO"
-            exit 1
-          fi
-          if [[ "$STAGING" != success ]]; then
-            echo "::error::Staging deployment contract gate failed: $STAGING"
-            exit 1
-          fi
-          if [[ "$IAC" != success ]]; then
-            echo "::error::IAM IaC gate failed: $IAC"
-            exit 1
-          fi
-          if [[ "$IMPACT" != success ]]; then
-            echo "::error::Impact analysis failed: $IMPACT"
-            exit 1
-          fi
-          for result in "$PYTHON" "$FRONTEND"; do
-            if [[ "$result" != success && "$result" != skipped ]]; then
-              echo "::error::An impacted gate failed: $result"
-              exit 1
-            fi
-          done
-          echo "Impact analysis passed; impacted gates have completed successfully." >> "$GITHUB_STEP_SUMMARY"
-
+      - name: Reconcile exact required CI outcomes
+        uses: EagleFox31/appfactory-project-automation/actions/impact-terminal@c140b876357474c2ab3f81dcca242b16e010f7a1
+        with:
+          needs_json: ${{ toJSON(needs) }}
+          policy_json: '{"impactJob":"impact","gateJobs":{"python":["python"],"frontend":["frontend"]},"alwaysJobs":["iac","production-deploy","seo"]}'
