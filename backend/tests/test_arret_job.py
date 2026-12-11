@@ -84,7 +84,7 @@ async def run():
     ok("ArretDemande traverse un `except Exception`",
        not issubclass(ArretDemande, Exception))
     jobs.arreter(jid, "cancelled")
-    evt = jobs.get(jid)["q"].get_nowait()
+    evt = jobs.get(jid)["evenements"].depuis(0)[-1][1]
     ok("le flux reçoit « stopped »",
        evt == {"type": "stopped", "mode": "cancelled", "limite": False}, str(evt))
     ok("arrêt d'un job fini refusé", not jobs.demander_arret(jid, "paused"))
@@ -93,7 +93,7 @@ async def run():
     jid = jobs.create()
     jobs.marquer_pause_limite(jid)
     jobs.arreter(jid, "paused")
-    evt = jobs.get(jid)["q"].get_nowait()
+    evt = jobs.get(jid)["evenements"].depuis(0)[-1][1]
     ok("« stopped » d'une pause à la limite porte limite=True",
        evt == {"type": "stopped", "mode": "paused", "limite": True}, str(evt))
     jobs.forget(jid)
@@ -266,12 +266,10 @@ async def run():
             ok("résultat d'un job arrêté : 409, pas 202", r.status_code == 409, str(r.status_code))
 
             # Reconnexion SSE : l'événement final déjà consommé est reconstitué.
-            q = jobs.get(job_id)["q"]
-            while not q.empty():
-                q.get_nowait()
+            deja_recus = jobs.get(job_id)["evenements"].dernier()
             jeton = entetes["Authorization"].split()[1]
             with client.stream("GET", f"/api/translate/events/{job_id}",
-                               params={"token": jeton}) as flux:
+                               params={"token": jeton, "depuis": deja_recus}) as flux:
                 corps = "".join(flux.iter_text())
             ok("SSE : « stopped » rejoué à la reconnexion",
                '"type": "stopped"' in corps and '"mode": "paused"' in corps, corps[-200:])

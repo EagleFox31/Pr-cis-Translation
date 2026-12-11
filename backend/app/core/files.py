@@ -1,7 +1,8 @@
 """Aides pures autour des fichiers envoyes et des selections de pages.
 
-Aucune de ces fonctions ne touche au disque, au reseau ni a la base : elles
-transforment une valeur en une autre. C'est ce qui les rend testables seules et
+Elles ne touchent ni au reseau ni a la base ; seules l'empreinte et la taille
+lisent le disque, quand on leur donne un chemin. Les autres transforment une
+valeur en une autre. C'est ce qui les rend testables seules et
 reutilisables par les routes comme par les executeurs de traduction.
 """
 from __future__ import annotations
@@ -10,8 +11,21 @@ import hashlib
 import os
 
 
-def get_file_hash(file_bytes: bytes) -> str:
-    return hashlib.sha256(file_bytes).hexdigest()[:12]
+def get_file_hash(source: bytes | str) -> str:
+    """Empreinte du contenu : des octets, ou un chemin lu par morceaux (même
+    résultat, sans charger le fichier)."""
+    if isinstance(source, str):
+        h = hashlib.sha256()
+        with open(source, "rb") as f:
+            for morceau in iter(lambda: f.read(1 << 20), b""):
+                h.update(morceau)
+        return h.hexdigest()[:12]
+    return hashlib.sha256(source).hexdigest()[:12]
+
+
+def taille_source(source: bytes | str) -> int:
+    """Taille en octets d'un contenu donné en octets ou par son chemin."""
+    return os.path.getsize(source) if isinstance(source, str) else len(source)
 
 def sanitize_filename(name: str) -> str:
     stem = os.path.splitext(name)[0]

@@ -2,6 +2,7 @@
  * Client HTTP pour l'API backend — gestion automatique du JWT + refresh.
  */
 import i18n from '../i18n';
+import { lireRetryAfter } from './sondage';
 
 // Vide = même origine, le proxy Vite redirige /api vers le backend
 const API_BASE = import.meta.env.VITE_API_BASE || '';
@@ -160,7 +161,7 @@ async function request(
   path: string,
   body?: unknown,
   extraHeaders?: Record<string, string>,
-): Promise<{ ok: boolean; status: number; data: unknown }> {
+): Promise<{ ok: boolean; status: number; data: unknown; retryAfter: number | null }> {
   const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -206,7 +207,8 @@ async function request(
   let data: unknown = null;
   try { data = await res.json(); } catch { /* pas de JSON */ }
 
-  return { ok: res.ok, status: res.status, data };
+  // `Retry-After` (secondes) : lu par les relectures de suivi après un 429/503.
+  return { ok: res.ok, status: res.status, data, retryAfter: lireRetryAfter(res.headers.get('Retry-After')) };
 }
 
 const api = {
