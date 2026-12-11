@@ -76,6 +76,10 @@ class SignalUnitTests(unittest.TestCase):
 
 class AbuseApplicationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # Compteurs de débit remis à zéro : un test ne consomme pas le quota d'un autre.
+        from app.rate_limit import limiter
+        if limiter is not None:
+            limiter.reset()
         self.fx = fixtures.BetaTests()
         await self.fx.asyncSetUp()
         self.client = self.fx.client

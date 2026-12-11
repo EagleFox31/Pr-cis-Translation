@@ -9,7 +9,6 @@ import { reportClientError } from '../lib/errorReporting';
 import HeroSection from '../components/hero/HeroSection';
 import LanguageMarquee from '../components/hero/LanguageMarquee';
 import FeaturesGrid from '../components/features/FeaturesGrid';
-import AudienceSection from '../components/audience/AudienceSection';
 import StorySection from '../components/story/StorySection';
 import type { QueueEta } from '../components/story/QueueBanner';
 import type { Ajustement } from '../components/preview/ViewerToolbar';
@@ -19,6 +18,10 @@ import { showToast } from '../components/ui/Toast';
 import PaymentModal from '../components/payment/LazyPaymentModal';
 import { useTelechargementLibres } from '../components/library/TelechargementLibres';
 import FenetreRetraduire from '../components/library/FenetreRetraduire';
+import { lancerAction } from '../hooks/useActionDocument';
+import { telechargerFichier } from '../lib/telechargerFichier';
+import { telechargerOriginal } from '../lib/telechargerOriginal';
+import { detailLisible } from '../lib/messageErreur';
 import DocumentLibrary from '../components/library/DocumentLibrary';
 import { useAuth } from '../contexts/AuthContext';
 import { useDocumentLibrary, STATUTS_REPRENABLES, type DocMeta } from '../hooks/useDocumentLibrary';
@@ -35,22 +38,19 @@ import { openNouveautes } from '../components/nouveautes/nouveautesBus';
 import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
+import { deposerDocument, documentSourceDe, ErreurDepotDocument } from '../services/depot';
 import { texteAvis } from '../lib/avis';
+import { SourcePages } from '../lib/apercuPages';
+import { useOngletVisible } from '../hooks/useSondage';
+import { ATTENTE_MAX_MS, prochainDelai } from '../services/sondage';
+
+/** Relecture d'un aperçu rouvert pendant sa traduction (base, ± hasard). */
+const SUIVI_MS = 3000;
 
 
 export default function Home() {
   const { t, i18n } = useTranslation();
   const [isAnnual, setIsAnnual] = useState(false);
-
-  // Le <head> prérendu est en français (contrat vérifié par la CI SEO). Une
-  // fois l'application chargée, titre, description et `lang` suivent la
-  // langue de l'interface, pour que l'onglet et le lecteur d'écran d'un
-  // visiteur anglophone ne restent pas en français.
-  useEffect(() => {
-    document.documentElement.lang = i18n.language.slice(0, 2);
-    document.title = t('seo.home_title');
-    document.querySelector('meta[name="description"]')?.setAttribute('content', t('seo.home_description'));
-  }, [i18n.language, t]);
   const [activeSection, setActiveSection] = useState('hero');
   const [showPreview, setShowPreview] = useState(false);
   // Lu à la fin d'une traduction : l'aperçu ouvert annonce déjà l'état.
@@ -74,6 +74,9 @@ export default function Home() {
   // en direct, où la source est le fichier local que l'utilisateur vient de
   // déposer, dans son format d'origine.
   const [sourceIsPdf, setSourceIsPdf] = useState(false);
+  // Document de la bibliothèque dont l'original sert de source à la traduction
+  // en cours (relance, nouvelle traduction) : le File envoyé est un repère vide.
+  const [docSourceId, setDocSourceId] = useState<string | null>(null);
   const [translatedBlob, setTranslatedBlob] = useState<Blob | null>(null);
   // Le blob traduit affiché est-il DÉJÀ un PDF ?
   //
@@ -130,6 +133,31 @@ export default function Home() {
   // Échecs d'affilée PENDANT le suivi : un raté réseau ne doit pas figer
   // l'aperçu, mais un document disparu ne doit pas être redemandé sans fin.
   const echecsSuivi = useRef(0);
+  // Refus « revenez plus tard » (429/503) d'affilée pendant le suivi : ils ne
+  // coupent pas le suivi, ils l'espacent (lot 5, M7).
+  const saturesSuivi = useRef(0);
+  const [apercuSature, setApercuSature] = useState(false);
+  // Fin du `Retry-After` en cours (0 = aucun) : le retour sur l'onglet le respecte.
+  const pasAvantApercu = useRef(0);
+  // Onglet caché : la relance due attend le retour sur l'onglet.
+  const ongletVisible = useOngletVisible();
+  const relanceAuRetour = useRef(false);
+  /** Oublie le rythme du suivi : autre document, aperçu fermé, arrêt. */
+  const oublierRythmeSuivi = useCallback(() => {
+    saturesSuivi.current = 0;
+    pasAvantApercu.current = 0;
+    relanceAuRetour.current = false;
+    setApercuSature(false);
+  }, []);
+  useEffect(() => {
+    // Retour sur l'onglet pendant un suivi : relire tout de suite (le nouvel
+    // armement remplace la relance en attente), sauf `Retry-After` en cours.
+    if (!ongletVisible || !(relanceAuRetour.current || enSuivi.current || saturesSuivi.current > 0)) return;
+    relanceAuRetour.current = false;
+    const id = window.setTimeout(() => setPreviewPoll((n) => n + 1),
+      Math.max(0, pasAvantApercu.current - Date.now()));
+    return () => window.clearTimeout(id);
+  }, [ongletVisible]);
   // Document de la BIBLIOTHÈQUE en cours d'aperçu (null = traduction en direct,
   // qui reçoit ses pages par le flux et n'a rien à redemander).
   const [libraryDocId, setLibraryDocId] = useState<string | null>(null);
@@ -153,7 +181,7 @@ export default function Home() {
   const stream = useStreamingTranslation(user?.plan === 'free');
 
   // ---- Document library ----
-  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
+  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, ralenti: bibliothequeRalentie, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, deleteDocuments, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
 
   // Les droits du document viennent du serveur ; une mise à jour de la
   // bibliothèque après paiement doit aussi débloquer l'aperçu déjà ouvert.
@@ -255,8 +283,34 @@ export default function Home() {
       // Mémorisé pour rejouer après un achat de pages (402) : en ENTIER, un
       // achat sert à couvrir tout le document, jamais à rejouer une version partielle.
       lastConfigRef.current = { ...config, coverOnly: false };
-      setSelectedFile(file);
-      setSourceIsPdf(false);      // fichier local, format d'origine
+      const token = ++openToken.current;
+      const docSource = documentSourceDe(file);
+      setDocSourceId(docSource ?? null);
+      if (docSource) {
+        // Dépôt fait depuis la bibliothèque : le File n'est qu'un repère vide
+        // (le serveur détient l'original). Le panneau gauche affiche la
+        // conversion PDF de l'original, comme à l'ouverture du document.
+        setSelectedFile(null);
+        setSourceIsPdf(true);
+        setSourceEnAttente(true);
+        // L'extension choisit la lecture page par page d'une présentation ;
+        // `SourcePages` est gardé tel quel (l'envelopper dans un File
+        // donnerait un fichier vide).
+        const ext = file.name.split('.').pop()?.toLowerCase();
+        getOriginalBlob(docSource, true, ext).then((src) => {
+          if (openToken.current !== token || !src) return;
+          if (src instanceof SourcePages) {
+            setSelectedFile(new SourcePages(file.name, src.chemin, src.requete, src.repli));
+          } else {
+            setSelectedFile(new File([src], file.name, { type: 'application/pdf' }));
+          }
+        }).catch(() => { /* panneau gauche vide : le viewer le gère */ })
+          .finally(() => { if (openToken.current === token) setSourceEnAttente(false); });
+      } else {
+        setSelectedFile(file);
+        setSourceIsPdf(false);      // fichier local, format d'origine
+        setSourceEnAttente(false);
+      }
       setTargetLang(targetLang);
       // Une traduction EN DIRECT reçoit ses pages par le flux : elle n'a rien
       // à redemander au serveur. Sans cette remise à zéro, l'effet d'aperçu
@@ -276,15 +330,23 @@ export default function Home() {
       stream
         .start(file, targetLang, pages, debug, precise, onAccepted, coverOnly, beta, resumeOf, images, nbPages)
         .then((result) => {
-          setTranslatedBlob(result.blob);
+          // Aperçu : hors PDF, le flux garde l'aperçu PDF complet du serveur
+          // (`partialBlob`) ; y substituer le fichier final forçait une
+          // reconversion entière. Le téléchargement lit `stream.result`.
+          const finalPdf = result.filename.toLowerCase().endsWith('.pdf');
+          setTranslatedBlob(finalPdf || !result.apercu ? result.blob : null);
           setTranslatedIsPdf(false);   // le RÉSULTAT est au format d'origine
           setTranslatedFilename(result.filename);
           const ext = result.filename.split('.').pop()?.toLowerCase() ?? 'pdf';
-          saveDocument(result.blob, result.filename, {
-            originalName: file.name,
-            targetLang,
-            ext,
-          });
+          // Visiteur : la bibliothèque locale garde le fichier lui-même ; un
+          // aperçu par pages (0 octet, essai) n'est pas un fichier à garder.
+          if (user || result.blob.size > 0) {
+            saveDocument(result.blob, result.filename, {
+              originalName: file.name,
+              targetLang,
+              ext,
+            });
+          }
           // Le serveur a déjà appliqué le budget choisi (Bêta, forfait ou
           // pages achetées) : le nom du forfait ne décrit pas cette livraison.
           // Aperçu ouvert : la barre d'outils dit déjà « Traduction terminée ».
@@ -297,7 +359,7 @@ export default function Home() {
           refresh();
         });
     },
-    [stream, saveDocument, refresh, t],
+    [stream, saveDocument, refresh, getOriginalBlob, t, user],
   );
 
   // ---- Library preview ----
@@ -331,6 +393,7 @@ export default function Home() {
       fullDocFor.current = null;
       enSuivi.current = false;
       echecsSuivi.current = 0;
+      oublierRythmeSuivi();
       setLibraryDocId(req.docId);
       setAdminDoc(null);
       setTraductionManquante(false);
@@ -352,7 +415,10 @@ export default function Home() {
       setSourceIsPdf(true);
       setSourceEnAttente(true);
       req.source.then((src) => {
-        if (fresh() && src) {
+        if (fresh() && src instanceof SourcePages) {
+          // Longue présentation : lue page par page par le lecteur.
+          setSelectedFile(new SourcePages(req.filename, src.chemin, src.requete, src.repli));
+        } else if (fresh() && src) {
           setSelectedFile(new File([src], req.filename, { type: 'application/pdf' }));
         } else if (fresh()) {
           setSourceManquante(true);
@@ -366,36 +432,67 @@ export default function Home() {
   );
 
   // ---- Retry : relance la traduction d'un document en erreur ----------------
-  const handleRetry = useCallback(
-    async (doc: import('../hooks/useDocumentLibrary').DocMeta) => {
-      const blob = await getOriginalBlob(doc.id);
-      // Original illisible ou vide (écrit disque plein) : il n'y a rien à
-      // relancer, le fichier doit être renvoyé.
-      if (!blob || blob.size === 0) {
+  // Un seul chemin pour « Relancer » et « Traduire à nouveau » : l'original est
+  // déposé côté serveur (même dépôt qu'un fichier choisi à l'écran), il ne
+  // descend plus dans le navigateur pour être renvoyé.
+  const lancerDepuisDocument = useCallback(
+    async (doc: DocMeta, reprise: boolean, targetLang?: string): Promise<boolean> => {
+      let file: File;
+      try {
+        file = await deposerDocument(doc.id, doc.originalName);
+      } catch (err) {
+        // Serveur qui demande d'attendre (429, 503) même après les essais :
+        // l'original est toujours là, il ne faut pas demander de le renvoyer.
+        if (err instanceof ErreurDepotDocument && err.sature) {
+          showToast('error', t('story.retry_unavailable_title'),
+            t(err.statut === 503 ? 'server_errors.service_busy' : 'server_errors.rate_limited'));
+          return false;
+        }
+        // Original absent du serveur (404, 410) ou dépôt impossible : le
+        // fichier doit être renvoyé.
         showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
-        return;
+        return false;
       }
-      const file = new File([blob], doc.originalName);
-      // L'ancien document n'est supprimé qu'une fois le nouveau ACCEPTÉ : le
-      // supprimer d'abord purgeait le dossier du job, et avec lui les pages
-      // déjà traduites que la relance aurait reprises. Refusée (quota, 402),
-      // la relance laisse l'ancien en place.
       // Mêmes réglages qu'au départ : ce sont eux qui retrouvent les pages
       // déjà traduites (sinon tout repart de zéro, et à un autre prix).
-      handleStartTranslate({
+      const reglages = {
         file,
-        targetLang: doc.targetLang,
         pages: doc.reglages?.pages ?? '',
         debug: false,
         precise: doc.reglages?.precise ?? false,
         beta: doc.reglages ? doc.reglages.beta : undefined,
-        images: doc.reglages?.qsuffix?.includes('_img') ?? false,
-        // Le serveur ne compte la remise que pour un document interrompu.
-        resumeOf: STATUTS_REPRENABLES.includes(doc.status) ? doc.id : undefined,
-        onAccepted: () => { deleteDocument(doc.id).catch(() => { /* déjà parti */ }); },
-      });
+      };
+      if (reprise) {
+        // L'ancien document n'est supprimé qu'une fois le nouveau ACCEPTÉ : le
+        // supprimer d'abord purgeait le dossier du job, et avec lui les pages
+        // déjà traduites que la relance aurait reprises. Refusée (quota, 402),
+        // la relance laisse l'ancien en place.
+        handleStartTranslate({
+          ...reglages,
+          targetLang: doc.targetLang,
+          images: doc.reglages?.qsuffix?.includes('_img') ?? false,
+          // Le serveur ne compte la remise que pour un document interrompu.
+          resumeOf: STATUTS_REPRENABLES.includes(doc.status) ? doc.id : undefined,
+          onAccepted: () => { deleteDocument(doc.id, { immediat: true }).catch(() => { /* déjà parti */ }); },
+        });
+      } else {
+        setShowLibrary(false);
+        // Rien n'est supprimé. Les images sont proposées après le texte, comme
+        // pour un nouveau dépôt.
+        handleStartTranslate({ ...reglages, targetLang: targetLang ?? doc.targetLang, images: false });
+      }
+      return true;
     },
-    [getOriginalBlob, deleteDocument, handleStartTranslate, t],
+    [deleteDocument, handleStartTranslate, t],
+  );
+
+  // Reprendre / Réessayer : le document est réservé le temps du dépôt de
+  // l'original ; un second clic est ignoré, la carte affiche « Reprise… ».
+  const handleRetry = useCallback(
+    async (doc: DocMeta) => {
+      await lancerAction(doc.id, 'reprise', () => lancerDepuisDocument(doc, true));
+    },
+    [lancerDepuisDocument],
   );
 
   // ---- Traduire à nouveau : un document terminé, depuis son original -------
@@ -404,24 +501,12 @@ export default function Home() {
   const [aRetraduire, setARetraduire] = useState<DocMeta | null>(null);
   const handleRetranslate = useCallback(
     async (doc: DocMeta, targetLang: string) => {
-      setARetraduire(null);
-      const blob = await getOriginalBlob(doc.id);
-      if (!blob || blob.size === 0) {
-        showToast('error', t('story.retry_unavailable_title'), t('story.retry_unavailable_hint'));
-        return;
-      }
-      setShowLibrary(false);
-      handleStartTranslate({
-        file: new File([blob], doc.originalName),
-        targetLang,
-        pages: doc.reglages?.pages ?? '',
-        debug: false,
-        precise: doc.reglages?.precise ?? false,
-        beta: doc.reglages ? doc.reglages.beta : undefined,
-        images: doc.reglages?.qsuffix?.includes('_img') ?? false,
-      });
+      // La fenêtre reste ouverte (bouton en chargement) jusqu'au départ de la
+      // relance ; un échec la laisse ouverte, le bouton redevient disponible.
+      const partie = await lancerAction(doc.id, 'retraduction', () => lancerDepuisDocument(doc, false, targetLang));
+      if (partie) setARetraduire((courant) => (courant?.id === doc.id ? null : courant));
     },
-    [getOriginalBlob, handleStartTranslate, t],
+    [lancerDepuisDocument],
   );
 
   // ---- Demande venue du tiroir d'une autre page (admin, intégrations) -------
@@ -454,7 +539,7 @@ export default function Home() {
       handleLibraryPreview({
         docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
         enCours: doc.status === 'translating',
-        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true),
+        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true, doc.ext),
       });
     }
   }, [demande, documents, bibliothequeChargee, navigate, location.pathname, handleRetry, handleLibraryPreview, getOriginalBlob, t]);
@@ -493,7 +578,7 @@ export default function Home() {
         undefined, { label: t('admin_docs.copy_open', 'Ouvrir ma copie'), onClick: ouvrir });
     } catch (err) {
       showToast('error', t('admin_docs.copy_error', 'La copie n’a pas pu être créée.'),
-        err instanceof Error ? err.message : undefined);
+        detailLisible(err));
     } finally {
       setCopieEnCours(false);
     }
@@ -515,6 +600,7 @@ export default function Home() {
     if (!libraryDocId || !showPreview) {
       // Plus d'aperçu de bibliothèque : le suivi en cours n'a plus d'objet.
       enSuivi.current = false; echecsSuivi.current = 0;
+      oublierRythmeSuivi();
       setSuiviBiblio(null);
       return;
     }
@@ -550,12 +636,21 @@ export default function Home() {
 
     const token = ++pageToken.current;
     let relance: ReturnType<typeof setTimeout> | undefined;
-    if (!enSuivi.current) setPreviewLoading(true);
+    // Relance du suivi : rythme de `services/sondage.ts`, rien tant que
+    // l'onglet est caché (la relance part au retour).
+    const relancer = (delai: number) => {
+      relance = setTimeout(() => {
+        if (document.visibilityState === 'hidden') { relanceAuRetour.current = true; return; }
+        setPreviewPoll((n) => n + 1);
+      }, delai);
+    };
+    // Pas de chargeur remis à chaque relance après un refus : il clignoterait.
+    if (!enSuivi.current && saturesSuivi.current === 0) setPreviewLoading(true);
     const echec = () => {
       if (pageToken.current !== token) return;
       if (enSuivi.current && echecsSuivi.current < 3) {
         echecsSuivi.current += 1;
-        relance = setTimeout(() => setPreviewPoll((n) => n + 1), 3000);
+        relancer(prochainDelai(SUIVI_MS, echecsSuivi.current));
       } else {
         enSuivi.current = false;
         echecsSuivi.current = 0;
@@ -569,6 +664,19 @@ export default function Home() {
         // demandée avant écrase la page rapide demandée après.
         if (pageToken.current !== token) return;
         if (!res) { echec(); return; }
+        if (res.sature !== undefined) {
+          // Le serveur demande d'attendre : on garde l'état affiché (ou le
+          // chargement, à la première lecture) et on espace, sans compter un
+          // échec qui couperait le suivi.
+          saturesSuivi.current += 1;
+          setApercuSature(true);
+          pasAvantApercu.current = res.sature ? Date.now() + Math.min(ATTENTE_MAX_MS, res.sature * 1000) : 0;
+          relancer(prochainDelai(SUIVI_MS, saturesSuivi.current, res.sature));
+          return;
+        }
+        saturesSuivi.current = 0;
+        pasAvantApercu.current = 0;
+        setApercuSature(false);
         if (res.missing) {
           enSuivi.current = false;
           setSuiviBiblio(null);
@@ -593,7 +701,7 @@ export default function Home() {
           // traduit (rien en cache, ça change) et on redemande jusqu'au rendu
           // final — sans quoi l'aperçu restait figé sur le premier état.
           if (res.blob) { setTranslatedBlob(res.blob); setTranslatedIsPdf(true); }
-          relance = setTimeout(() => setPreviewPoll((n) => n + 1), 3000);
+          relancer(prochainDelai(SUIVI_MS, 0));
           return;
         }
         if (!res.blob) return;
@@ -671,7 +779,7 @@ export default function Home() {
   const versTarifsRef = useRef<() => void>(() => {});
   const versTarifs = useCallback(() => versTarifsRef.current(), []);
   const {
-    telecharger: telechargerLibres, acheterLibres, fenetre: fenetreLibres,
+    telechargerTraduction, acheterLibres, fenetre: fenetreLibres,
   } = useTelechargementLibres({
     onChange: rafraichirSolde,
     onRegle: noterReglement,
@@ -702,8 +810,10 @@ export default function Home() {
 
   const handleDownload = useCallback(async () => {
     if (adminDoc) {
-      const { ok } = await downloadAdminDocument(adminDoc.docId, 'translated', translatedFilename || adminDoc.nom).catch(() => ({ ok: false }));
-      if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      await lancerAction(adminDoc.docId, 'telechargement', async () => {
+        const { ok } = await downloadAdminDocument(adminDoc.docId, 'translated', translatedFilename || adminDoc.nom).catch(() => ({ ok: false }));
+        if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      });
       return;
     }
     // Le document est en bibliothèque : on redemande le rendu au serveur. Le
@@ -715,25 +825,22 @@ export default function Home() {
     // Le hook signale lui-même un échec : pas de repli sur le blob local, qui
     // contiendrait les pages non payées.
     if (id && user && translatedFilename) {
-      await telechargerLibres(id, translatedFilename);
+      await telechargerTraduction(id, translatedFilename);
       return;
     }
     // Visiteur sans compte en essai : le serveur ne peut rien lui remettre ;
     // le blob local contiendrait les pages voilées.
     if (isTrialMode) { versTarifs(); return; }
-    const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
-    const blob = frais ?? stream.result?.blob ?? translatedBlob;
-    if (blob && translatedFilename) {
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = translatedFilename;
-      document.body.appendChild(a);
-      a.click();
-      URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-    }
-  }, [adminDoc, libraryDocId, stream.documentId, stream.result, translatedBlob, translatedFilename, getBlob, t, user, telechargerLibres, isTrialMode, versTarifs]);
+    const remettre = async () => {
+      const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
+      // Aperçu par pages (0 octet) : ce n'est pas un fichier téléchargeable.
+      const blob = [frais, stream.result?.blob, translatedBlob].find((b) => b && b.size > 0);
+      // Résultat refusé (402) : seul l'aperçu existe, le fichier s'achète.
+      if (!blob && stream.result) { versTarifs(); return; }
+      if (blob && translatedFilename) telechargerFichier(blob, translatedFilename);
+    };
+    if (id) await lancerAction(id, 'telechargement', remettre); else await remettre();
+  }, [adminDoc, libraryDocId, stream.documentId, stream.result, translatedBlob, translatedFilename, getBlob, t, user, telechargerTraduction, isTrialMode, versTarifs]);
 
   // ---- Pause / Annuler ----
   // Traduction lancée ici : le flux connaît le job. Document rouvert depuis la
@@ -744,7 +851,7 @@ export default function Home() {
     try {
       await stopTranslation(jobId, mode);
     } catch (err) {
-      showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+      showToast('error', t('story.stop_failed'), detailLisible(err));
       throw err;
     }
     refresh();
@@ -753,7 +860,7 @@ export default function Home() {
     if (stream.isTranslating) {
       // Le flux annonce `stopped` : c'est lui qui fige l'aperçu.
       await stream.stop(mode).catch((err) => {
-        showToast('error', t('story.stop_failed'), err instanceof Error ? err.message : undefined);
+        showToast('error', t('story.stop_failed'), detailLisible(err));
         throw err;
       });
     } else if (libraryJobId) {
@@ -770,7 +877,26 @@ export default function Home() {
   }, [stopJob]);
 
   // ---- Back from preview ----
+  // Quitter l'aperçu ne FAIT QUE fermer le suivi en direct : `stream.cancel()`
+  // coupe le flux local (EventSource), il n'arrête rien côté serveur — pour cela
+  // il y a `stream.stop` (Pause / Annuler). La traduction continue donc ; on le
+  // dit, avec un raccourci pour rouvrir l'aperçu.
+  const documentsRef = useRef(documents);
+  documentsRef.current = documents;
+  const rouvrirRef = useRef<(id: string) => void>(() => {});
+  rouvrirRef.current = (id) => {
+    const doc = documentsRef.current.find((d) => d.id === id);
+    if (!doc) { setShowLibrary(true); return; }
+    handleLibraryPreview({
+      docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
+      enCours: doc.status === 'translating',
+      source: getOriginalBlob(doc.id, true, doc.ext),
+    });
+  };
   const handleBack = useCallback(() => {
+    // Relevé AVANT la fermeture : après, l'état de suivi est remis à zéro.
+    const docEnCours = user && !adminDoc && (stream.isTranslating || suiviBiblio)
+      ? (libraryDocId ?? stream.documentId) : null;
     stream.cancel();
     setShowPreview(false);
     setPreviewFocus(false);         // on quitte aussi le mode agrandi
@@ -782,7 +908,13 @@ export default function Home() {
       setAdminDoc(null);
       if (user) navigate(adminDoc.retour);
     }
-  }, [stream, adminDoc, navigate, user]);
+    if (docEnCours) {
+      showToast('info', t('viewer.keeps_running'), undefined, {
+        label: t('viewer.open'),
+        onClick: () => rouvrirRef.current(docEnCours),
+      }, { duration: 8000 });
+    }
+  }, [stream, adminDoc, navigate, user, suiviBiblio, libraryDocId, t]);
 
   // Déconnexion (ou session expirée) : l'aperçu et le document courant
   // appartiennent au compte qui vient de partir, on les ferme.
@@ -937,28 +1069,25 @@ export default function Home() {
   // le fichier local, déjà en main.
   const handleDownloadOriginal = useCallback(async () => {
     if (adminDoc) {
-      const { ok } = await downloadAdminDocument(adminDoc.docId, 'original', adminDoc.nom).catch(() => ({ ok: false }));
-      if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      await lancerAction(adminDoc.docId, 'original', async () => {
+        const { ok } = await downloadAdminDocument(adminDoc.docId, 'original', adminDoc.nom).catch(() => ({ ok: false }));
+        if (!ok) showToast('error', t('admin_docs.download_error', 'Téléchargement impossible'));
+      });
       return;
     }
-    let blob: Blob | undefined;
-    let name = selectedFile?.name ?? 'document';
-    if (libraryDocId) {
-      blob = await getOriginalBlob(libraryDocId);
-      name = documents.find((d) => d.id === libraryDocId)?.originalName ?? name;
-    } else {
-      blob = selectedFile ?? undefined;
-    }
-    if (!blob) return;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    URL.revokeObjectURL(url);
-    document.body.removeChild(a);
-  }, [adminDoc, libraryDocId, selectedFile, documents, getOriginalBlob, t]);
+    // Traduction lancée depuis la bibliothèque : le panneau gauche n'a que la
+    // conversion PDF, l'original est celui du serveur.
+    const idServeur = libraryDocId ?? docSourceId;
+    await telechargerOriginal(idServeur, async () => {
+      const nomLocal = selectedFile?.name ?? 'document';
+      if (idServeur) {
+        const blob = await getOriginalBlob(idServeur);
+        const nom = documents.find((d) => d.id === idServeur)?.originalName ?? nomLocal;
+        return blob ? { blob, nom } : undefined;
+      }
+      return selectedFile ? { blob: selectedFile, nom: nomLocal } : undefined;
+    });
+  }, [adminDoc, libraryDocId, docSourceId, selectedFile, documents, getOriginalBlob, t]);
 
   // Aperçu du panneau « traduit » : blob final si dispo, sinon PDF partiel
   // (pages déjà prêtes), mis à jour au fil de l'eau pendant le streaming.
@@ -1086,9 +1215,11 @@ export default function Home() {
         documents={documents}
         loading={!bibliothequeChargee}
         erreur={bibliothequeErreur}
+        ralenti={bibliothequeRalentie}
         onRefresh={refresh}
         onPreview={handleLibraryPreview}
         onDelete={deleteDocument}
+        onDeleteMany={deleteDocuments}
         onClearAll={clearAll}
         getOriginalBlob={getOriginalBlob}
         onPaid={() => { refresh(); refreshUser(); }}
@@ -1101,8 +1232,6 @@ export default function Home() {
         <HeroSection />
 
         <FeaturesGrid />
-
-        <AudienceSection />
 
         <StorySection
           showPreview={showPreview}
@@ -1128,6 +1257,7 @@ export default function Home() {
           translationError={stream.error}
           translationNotice={fluxDuDoc && (stream.notice || stream.isTranslating) ? stream.notice
             : docBiblio && STATUTS_REPRENABLES.includes(docBiblio.status) ? t(`story.stopped_${docBiblio.status}`)
+            : apercuSature && libraryDocId ? t('library.service_busy')
             : texteAvis(docBiblio?.avis, t)}
           limitReached={stream.limitReached}
           creditsNeeded={stream.creditsNeeded}
@@ -1137,7 +1267,7 @@ export default function Home() {
           pagesLibres={pagesLibresAffichees}
           pagesNonPayees={pagesNonPayees}
           onBuyLibres={docCourant && translatedFilename
-            ? () => { void acheterLibres(docCourant, translatedFilename); } : undefined}
+            ? () => acheterLibres(docCourant, translatedFilename) : undefined}
           onTranslateWithoutImages={() => {
             const cfg = lastConfigRef.current;
             if (cfg) handleStartTranslate({ ...cfg, images: false, coverOnly: false });
@@ -1164,7 +1294,9 @@ export default function Home() {
           onRideauChange={setRideau}
           onPageChange={setCurrentPage}
           onDownload={handleDownload}
-          onDownloadOriginal={selectedFile || adminDoc ? handleDownloadOriginal : undefined}
+          onDownloadOriginal={selectedFile || docSourceId || adminDoc ? handleDownloadOriginal : undefined}
+          actionDocId={adminDoc?.docId ?? docCourant ?? null}
+          actionOriginalId={adminDoc?.docId ?? libraryDocId ?? docSourceId ?? null}
           onRetranslate={docRetraduisible ? () => setARetraduire(docRetraduisible) : undefined}
           onPagesLoaded={setNumPages}
           onLibraryOpen={() => setShowLibrary(true)}

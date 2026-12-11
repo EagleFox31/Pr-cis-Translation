@@ -55,10 +55,15 @@ python seed_admin.py
 # X-Forwarded-For n'est cru que s'il vient du réseau Docker (nginx, qui l'écrase
 # avec l'adresse réelle). Avec '*', n'importe quel émetteur pourrait choisir son
 # adresse et contourner les limites par IP.
+#
+# Pas de journal d'accès : il écrit l'adresse avec sa query, donc le jeton du
+# flux de progression (`?token=`). Le middleware de l'application journalise
+# déjà méthode, chemin et adresse du client, sans la query.
 exec uvicorn main:app \
     --host 0.0.0.0 \
     --port 8000 \
     --workers 1 \
+    --no-access-log \
     --proxy-headers \
     --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}" \
     --timeout-keep-alive 65

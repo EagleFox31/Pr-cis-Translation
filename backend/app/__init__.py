@@ -21,6 +21,7 @@ d'appeler un service depuis un script, sans rien entraîner derrière.
 """
 from __future__ import annotations
 
+import re as _re
 import threading
 from contextlib import asynccontextmanager
 
@@ -113,6 +114,34 @@ def _afficher_banniere() -> None:
         pass    # un décor ne fait jamais échouer un démarrage
 
 
+class RendreLectures:
+    """Rend le budget des lectures (services/memoire.py, `lectures`) pris par
+    une requête, une fois sa réponse entièrement envoyée : le contenu lu reste
+    en mémoire jusque-là (un aperçu renvoie le PDF lu). Middleware ASGI pur :
+    le `finally` passe aussi après une erreur ou une coupure du client."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            for rendre in scope.get("liberations", ()):
+                rendre()
+
+
+_RELECTURES_DE_SUIVI = _re.compile(
+    r"/health|/api/documents|/api/documents/[^/]+/(?:preview|pages-illisibles)")
+
+
+def est_relecture_de_suivi(chemin: str) -> bool:
+    """Chemin relu en boucle par un onglet ouvert : la liste de la
+    bibliothèque, l'aperçu rouvert pendant sa traduction, les pages
+    illisibles, et la sonde de santé."""
+    return _RELECTURES_DE_SUIVI.fullmatch(chemin) is not None
+
+
 def create_app() -> FastAPI:
     """Construit et câble l'application."""
     # AVANT tout le reste : un service qui démarre avec un secret public est
@@ -158,27 +187,44 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Render", "X-Pages-Pretes", "X-Pages-Etats", "X-File-Attente"],
+        # Retry-After : lu par le site après un 429/503 pour relancer au bon moment.
+        expose_headers=["X-Render", "X-Pages-Pretes", "X-Pages-Etats", "X-File-Attente",
+                        "Retry-After"],
     )
 
     @application.middleware("http")
     async def log_requests(request: Request, call_next):
         ip = request.client.host if request.client else "unknown"
-        logger.info(f"Incoming request from IP: {ip} | Method: {request.method} "
-                    f"| Path: {request.url.path}")
-        response = await call_next(request)
+        entree = (f"Incoming request from IP: {ip} | Method: {request.method} "
+                  f"| Path: {request.url.path}")
+        # Relectures de suivi (lot 5, M7) : une par onglet toutes les 3-4 s.
+        # Réussies, elles noieraient le journal ; refusées, elles s'écrivent.
+        suivi = request.method == "GET" and est_relecture_de_suivi(request.url.path)
+        if not suivi:
+            logger.info(entree)
+        try:
+            response = await call_next(request)
+        except Exception:
+            if suivi:
+                logger.info(entree)        # la trace d'une erreur garde son entrée
+            raise
+        if suivi and response.status_code < 400:
+            return response
+        if suivi:
+            logger.info(entree)
         logger.info(f"Response status for IP {ip}: {response.status_code}")
         return response
+
+    application.add_middleware(RendreLectures)
 
     # Limitation de débit : `limiter` est None si slowapi manque, et
     # `rate_limit_decorator` devient alors neutre. Rien d'autre ne change.
     from app.rate_limit import limiter
     if limiter is not None:
-        from slowapi import _rate_limit_exceeded_handler
         from slowapi.errors import RateLimitExceeded
+        from app.rate_limit import refus_trop_de_requetes
         application.state.limiter = limiter
-        application.add_exception_handler(RateLimitExceeded,
-                                          _rate_limit_exceeded_handler)
+        application.add_exception_handler(RateLimitExceeded, refus_trop_de_requetes)
 
     # Les routeurs sont importés ICI, pas en tête de module : ils tirent les
     # services, qui tirent les moteurs. Au niveau du module, ce chargement
