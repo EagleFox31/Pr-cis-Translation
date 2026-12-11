@@ -70,6 +70,85 @@ def sans_balises(texte: str) -> str:
     return re.sub(r"\[\[/?\d+\]\]", "", nu)
 
 
+_ORPHELINE = re.compile(r"\[\[/?\d+\]\]")
+_BLANCS = (" ", " ", "\t", "\n", "\r")
+
+
+def _frontiere_espacee(parts: list[str] | None, i: int) -> bool:
+    """L'original avait-il une espace entre le morceau i et le morceau i+1 ?
+
+    Sources inconnues : on répond oui, un mot collé est le pire des deux maux.
+    """
+    if parts is None:
+        return True
+    if not (0 <= i < len(parts) - 1):
+        return False
+    return parts[i].endswith(_BLANCS) or parts[i + 1].startswith(_BLANCS)
+
+
+def _coller(avant: str, apres: str) -> str:
+    """`avant` + `apres`, sans espace doublée à la jonction."""
+    if avant.endswith(_BLANCS) and apres.startswith(_BLANCS):
+        return avant + apres.lstrip(" \t\r\n")
+    return avant + apres
+
+
+def morceaux(traduit: str, parts: list[str] | None) -> dict[int, str]:
+    """Le texte de chaque balise, à REMETTRE dans le document.
+
+    `parse` ne lit que l'intérieur des balises. Le modèle écrit pourtant parfois
+    entre elles : `[[0]]CATALOGUE[[/0]] [[1]]DES[[/1]]`. Jeter ce texte collait
+    les mots (« CATALOGUEDES »). Ici on le garde :
+
+    - une espace seule entre les balises i et i+1 n'est rendue que si l'original
+      avait une espace à cette frontière (`parts`, textes source des morceaux).
+      Sinon elle existe déjà dans le document (run « espace seule » non envoyé,
+      Word et PowerPoint) ou elle couperait un mot (« Sous- » | « titre »).
+      Ordre des balises changé : toujours rendue ;
+    - un mot ou une ponctuation hors balise va au morceau qui précède ; avant la
+      première balise, au premier ;
+    - les blancs du tout début et de la toute fin sont ignorés ;
+    - les balises orphelines sont retirées, jamais affichées.
+
+    Jamais d'espace doublée. Sans texte hors balise, le résultat est celui de
+    `parse`. Les contrôles (`parse`, `conforme`, `defauts`) n'utilisent pas cette
+    fonction : elle ne sert qu'à la réinjection.
+    """
+    texte = traduit or ""
+    trouves = list(_BALISE.finditer(texte))
+    if not trouves:
+        return {}
+    ordre = [int(m.group(1)) for m in trouves]
+    contenus = [m.group(2) for m in trouves]
+
+    def hors(debut: int, fin: int) -> str:
+        return re.sub(r"[ \t\r\n]+", " ", _ORPHELINE.sub("", texte[debut:fin]))
+
+    tete = hors(0, trouves[0].start()).lstrip(" ")
+    if tete:
+        contenus[0] = _coller(tete, contenus[0])
+
+    for k in range(len(trouves) - 1):
+        entre = hors(trouves[k].end(), trouves[k + 1].start())
+        if not entre:
+            continue
+        suivant = contenus[k + 1]
+        if entre.strip(" "):
+            if suivant.startswith(_BLANCS):
+                entre = entre.rstrip(" ")
+            contenus[k] = _coller(contenus[k], entre)
+        elif (ordre[k + 1] != ordre[k] + 1
+              or _frontiere_espacee(parts, ordre[k])):
+            if not (contenus[k].endswith(_BLANCS) or suivant.startswith(_BLANCS)):
+                contenus[k] += " "
+
+    queue = hors(trouves[-1].end(), len(texte)).rstrip(" ")
+    if queue:
+        contenus[-1] = _coller(contenus[-1], queue)
+
+    return dict(zip(ordre, contenus))
+
+
 def conforme(nb_runs: int, traduit: str) -> bool:
     """La réponse couvre-t-elle exactement les runs attendus ?"""
     return set(parse(traduit)) >= set(range(nb_runs))
@@ -305,8 +384,10 @@ def repartir(parts: list[str], traduit: str) -> list[str]:
         # « JOUR DE FORMATION » identique est un oubli, et rien dans le texte ne
         # les distingue. Ce jugement appartient au modèle, qu'on redemande à la
         # traduction (`defauts` → nouvelle passe). La réinjection, elle, ne
-        # supprime jamais un texte que quelqu'un a écrit.
-        return [trouve[i] for i in range(len(parts))]
+        # supprime jamais un texte que quelqu'un a écrit, y compris celui qu'il
+        # a placé entre les balises (`morceaux`).
+        rendus = morceaux(traduit, parts)
+        return [rendus[i] for i in range(len(parts))]
 
     # ── Réponse INCOMPLÈTE ───────────────────────────────────────────────
     plein = sans_balises(traduit).strip()
@@ -325,7 +406,8 @@ def repartir(parts: list[str], traduit: str) -> list[str]:
         # sa mise en forme. Deviner une répartition coûtait plus cher que de ne
         # pas deviner : la mise en forme est ce qu'on vend.
         if not _alignee_sur_les_mots(parts):
-            return [trouve.get(i, "") for i in range(len(parts))]
+            rendus = morceaux(traduit, parts)
+            return [rendus.get(i, "") for i in range(len(parts))]
         # Découpage aligné sur les mots : là, répartir a un sens et préserve la
         # mise en forme de chaque morceau (« Note : » en gras + le reste).
 
