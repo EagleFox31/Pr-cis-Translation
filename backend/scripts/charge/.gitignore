@@ -1,0 +1,10 @@
+gros.pdf
+jetons.json
+donnees/
+resultats/
+*.err
+*.out
+lourd.pdf
+diapos.pptx
+rapport.docx
+petit.pdf

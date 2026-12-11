@@ -89,7 +89,7 @@ class Routes(unittest.TestCase):
         trad = os.path.join(dossier, "translated_fr.json")
         open(trad, "w", encoding="utf-8").write("{}")
         module.ecrire_table(trad, {"word/media/image1.png": ROUGE}, {})
-        cache = render_cache.cache_path_for(trad)
+        cache = render_cache.cache_path_for(trad, "docx")
 
         moi = User(email=f"imgret-{uuid.uuid4().hex[:10]}@example.com",
                    plan="starter", email_verified=True)
@@ -141,20 +141,20 @@ class Routes(unittest.TestCase):
                 self.assertEqual(sien.translated_path, trad)
                 self.assertEqual(set(module.charger_table(trad)), {cle})      # intacte
                 self.assertEqual(module.charger_table(copie), {})
-                self.assertFalse(render_cache.cache_valid(copie))
+                self.assertFalse(render_cache.cache_valid(copie, "docx"))
                 self.assertTrue(c.get(url, headers=h(moi)).json()["images"][0]["originale"])
 
                 # Retour : même copie réutilisée, image traduite rétablie, et le
                 # rendu en cache de la copie (plus récent qu'elle) écarté.
-                cache_copie = render_cache.cache_path_for(copie)
+                cache_copie = render_cache.cache_path_for(copie, "docx")
                 open(cache_copie, "wb").write(b"%PDF rendu de la copie")
-                self.assertTrue(render_cache.cache_valid(copie))
+                self.assertTrue(render_cache.cache_valid(copie, "docx"))
                 r = c.patch(url, json={"cle": cle, "originale": False}, headers=h(moi))
                 self.assertEqual(r.status_code, 200, r.text)
                 async with session() as db:
                     self.assertEqual((await db.get(Document, docs[0])).translated_path, copie)
                 self.assertEqual(module.charger_table(copie), {cle: ROUGE})
-                self.assertFalse(render_cache.cache_valid(copie))
+                self.assertFalse(render_cache.cache_valid(copie, "docx"))
         finally:
             async with session() as db:
                 for u in (moi, autre):

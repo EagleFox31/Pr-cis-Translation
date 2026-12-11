@@ -48,6 +48,12 @@ from pptx.util import Inches                              # noqa: E402
 
 from engines.pptx.engine import PPTXTranslatorEngine, NAMESPACES  # noqa: E402
 
+# Ces routes sont appelées en direct, sans requête HTTP : la limite de débit
+# (qui en exige une) est coupée ici ; test_limite_debit la couvre.
+from app.rate_limit import limiter as _limiter  # noqa: E402
+if _limiter is not None:
+    _limiter.enabled = False
+
 NB_SLIDES = 12
 
 
@@ -689,7 +695,7 @@ async def test_cache_apercu(ok) -> None:
             ok("CACHE  page 2 : rend le même document",
                bytes(r2.body) == bytes(r1.body))
             ok("CACHE  le rendu est bien conservé sur disque",
-               render_cache.cache_valid(trad) is not None)
+               render_cache.cache_valid(trad, "pptx") is not None)
 
             # ── Le panneau SOURCE ────────────────────────────────────────
             # Il restait blanc : le client téléchargeait le PPTX natif puis le
