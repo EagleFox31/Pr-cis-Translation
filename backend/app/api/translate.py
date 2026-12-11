@@ -9,13 +9,17 @@ l'application, flux SSE compris, qui se fige.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import os
-import queue
+import threading
+import secrets
+import time
 from typing import Literal
 
 from fastapi import (APIRouter, Depends, File, Form, Header, HTTPException,
-                     Request, UploadFile)
+                     Query, Request, UploadFile)
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
@@ -24,20 +28,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.documents import _may_read_clear
 from app.config import ALLOWED_EXTENSIONS, MAX_FILE_SIZE, logger, resolve_quality
 from app.core.database import get_db
-from app.core.files import (get_file_hash, pages_token, parse_page_range,
+from app.core.files import (get_file_hash, taille_source, pages_token, parse_page_range,
                             sanitize_filename)
 from app.core.security import require_auth, verify_access_token
 from app.models import (Document, User, get_plan_page_limit,
                         get_plan_priority, get_plan_storage,
                         get_plan_monthly_pages, is_paid_plan,
                         KIND_CREDITS, KIND_FREE_OFFER, KIND_PLAN)
-from app.rate_limit import verify_api_key
+from app.config import (LIMITE_APERCU_PDF, LIMITE_ENVOI, LIMITE_SUIVI,
+                        LIMITE_TRADUCTION)
+from app.rate_limit import limite, verify_api_key
+from app.services.reponse_page import reponse_page_pdf
 from app.services.documents import acces_archive, FORMATS_LIBRES
 from app.services.documents import (build_job_paths, cap_pages_for_plan,
-                                    count_pages, pages_avec_texte, pages_faites,
+                                    count_pages, LectureDisque,
+                                    pages_avec_texte, pages_faites,
                                     pages_selectionnees, reglages_de,
                                     translation_path_for)
-from app.services import depots, stockage, usage
+from app.services import depots, memoire, stockage, usage
 from app.services import anti_abus
 from app.services import beta
 from app.services import avis_document
@@ -46,16 +54,61 @@ from app.services.images_document import IMAGES_PROPOSABLES, lister as lister_im
 from app.services.ocr import OCR_VERSION
 from app.services.ocr_v2.detect import Tesseract
 from app.services.jobs import STATUTS_ARRET, STATUTS_REPRENABLES, jobs
-from app.services.office import convert_to_pdf_bytes, office_illisible
-from app.services.scheduler import scheduler, scheduler_scans
+from app.services.office import (ConversionAbandonnee, convert_to_pdf_bytes,
+                                 office_illisible, preparer_apercu_async,
+                                 tour_conversion)
+from app.services.scheduler import refus_admission, scheduler, scheduler_scans
 from app.services.translation_runner import (run_pdf_v2_job,
                                              run_pptx_progressive_job,
                                              run_translation_job,
                                              run_xlsx_progressive_job,
+                                             _poser_original, _preparer_original,
                                              _sauver_original)
 from app.services.trial_preview import rasterize_for_trial
 
 router = APIRouter(tags=["Traduction"])
+
+
+# Brouillons d'original écrits pendant une demande de traduction : effacés à la
+# fin de la demande quoi qu'il arrive (refus, erreur). Un brouillon déjà renommé
+# en original n'existe plus et n'est pas touché.
+_BROUILLONS: contextvars.ContextVar[list] = contextvars.ContextVar("brouillons")
+
+
+def _efface_brouillons(f):
+    @functools.wraps(f)
+    async def enveloppe(*args, **kwargs):
+        jeton = _BROUILLONS.set([])
+        try:
+            return await f(*args, **kwargs)
+        finally:
+            for chemin in _BROUILLONS.get():
+                try:
+                    os.remove(chemin)
+                except OSError:
+                    pass
+            _BROUILLONS.reset(jeton)
+    return enveloppe
+
+
+async def _sur_le_depot(source: "bytes | str", fn, *args):
+    """Lance `fn` hors de la boucle. Pour un PDF lu depuis son dépôt (`source`
+    est un chemin), avant tout débit : un dépôt purgé entre-temps répond 410
+    (le navigateur renvoie alors le fichier), toute autre erreur de lecture ou
+    d'écriture du disque 503 — jamais une page facturée au hasard. Par octets,
+    les erreurs passent telles quelles."""
+    try:
+        return await run_in_threadpool(fn, *args)
+    except FileNotFoundError:
+        if not isinstance(source, str):
+            raise
+        raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+    except OSError as e:
+        if not isinstance(source, str) and not isinstance(e, LectureDisque):
+            raise
+        logger.warning("Lecture du dépôt impossible : %s", e)
+        raise HTTPException(status_code=503,
+                            detail="Lecture du fichier momentanément impossible. Réessayez.")
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -65,6 +118,49 @@ def _selection_normale(pages, nb_pages: int):
     if not pages or set(pages) == set(range(1, nb_pages + 1)):
         return None
     return set(pages)
+
+
+class OriginalSurDisque:
+    """Renvoi vers l'original d'un job, déjà écrit sur disque.
+
+    La file d'attente garde les arguments du job tant qu'il attend : y mettre
+    les octets du fichier retenait jusqu'à 100 Mo par travail en attente. Elle
+    ne garde plus que ce renvoi ; les octets sont relus au démarrage du job
+    (`_relire_original`)."""
+    __slots__ = ("chemin",)
+
+    def __init__(self, chemin: str) -> None:
+        self.chemin = chemin
+
+    def lire(self) -> bytes:
+        with open(self.chemin, "rb") as f:
+            return f.read()
+
+    def __repr__(self) -> str:
+        return f"OriginalSurDisque({self.chemin!r})"
+
+
+def _relire_original(cible):
+    """Enveloppe la cible d'un job : au démarrage, remplace l'argument 1
+    (`OriginalSurDisque`) par les octets lus sur le disque, puis lance la vraie
+    cible.
+
+    Si la relecture échoue, l'exception remonte : le worker de l'ordonnanceur
+    la journalise et ferme le job en erreur (`jobs.error`), ce qui rembourse
+    exactement comme l'échec d'un runner. Rien n'est avalé."""
+    @functools.wraps(cible)
+    def lancee(*args):
+        original = args[1]
+        if isinstance(original, OriginalSurDisque):
+            try:
+                octets = original.lire()
+            except OSError as e:
+                logger.error("Job %s : original illisible (%s) : %s",
+                             args[0], original.chemin, e)
+                raise
+            args = (args[0], octets, *args[2:])
+        return cible(*args)
+    return lancee
 
 
 @router.options("/api/translate")
@@ -103,12 +199,18 @@ async def upload_options():
 _OFFICE_ILLISIBLE = ("Fichier incomplet ou corrompu : il n'a pas pu être ouvert. "
                      "Renvoyez le fichier d'origine depuis votre ordinateur.")
 
+# Taille du tampon d'écriture du dépôt : chaque tampon plein part sur le disque.
+_TAMPON_DEPOT = 1024 * 1024
+
 # Garde une référence aux conversions lancées au dépôt (sinon le ramasse-miettes
 # peut les couper en route).
 _conversions_depot: set = set()
+# Dernière conversion préparée à l'avance, par compte (voir `upload_endpoint`).
+_conversions_par_compte: dict = {}
 
 
 @router.post("/api/upload")
+@limite(LIMITE_ENVOI)
 async def upload_endpoint(
     request: Request,
     nom: str = "",
@@ -135,54 +237,133 @@ async def upload_endpoint(
         raise HTTPException(status_code=413, detail=trop_gros)
 
     # Réception en morceaux : l'envoi est coupé dès que la limite est dépassée,
-    # même si l'annonce de taille manquait ou mentait.
-    morceaux: list[bytes] = []
+    # même si l'annonce de taille manquait ou mentait. Le contenu est écrit sur
+    # le disque au fil de l'eau (par tampons d'environ 1 Mo, hors de la boucle) :
+    # un fichier de 100 Mo ne se retrouve jamais en mémoire, ni en double.
+    await run_in_threadpool(os.makedirs, depots.DOSSIER, exist_ok=True)
+    recu_tmp = os.path.join(depots.DOSSIER, f"_recu_{secrets.token_hex(8)}")
     recu = 0
-    async for morceau in request.stream():
-        recu += len(morceau)
-        if recu > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail=trop_gros)
-        morceaux.append(morceau)
-    if not recu:
-        raise HTTPException(status_code=400, detail="Fichier vide.")
-    data = b"".join(morceaux)
-    del morceaux
-    if office_illisible(data, ext):
-        raise HTTPException(status_code=400, detail=_OFFICE_ILLISIBLE)
+    sortie = None
+    try:
+        sortie = await run_in_threadpool(open, recu_tmp, "wb")
+        tampon = bytearray()
+        async for morceau in request.stream():
+            recu += len(morceau)
+            if recu > MAX_FILE_SIZE:
+                raise HTTPException(status_code=413, detail=trop_gros)
+            tampon += morceau
+            if len(tampon) >= _TAMPON_DEPOT:
+                await run_in_threadpool(sortie.write, bytes(tampon))
+                tampon.clear()
+        if tampon:
+            await run_in_threadpool(sortie.write, bytes(tampon))
+        del tampon
+        # Fermé ici, de façon synchrone : rien à vider de plus que le reste du
+        # tampon du fichier, et la fermeture doit aboutir même si la requête
+        # est annulée en route.
+        sortie.close()
+        sortie = None
+        if not recu:
+            raise HTTPException(status_code=400, detail="Fichier vide.")
+        if await run_in_threadpool(office_illisible, recu_tmp, ext):
+            raise HTTPException(status_code=400, detail=_OFFICE_ILLISIBLE)
 
-    def ecrire(chemin: str) -> int:
-        with open(chemin, "wb") as f:
-            f.write(data)
-        return len(data)
+        def deplacer(chemin: str) -> int:
+            os.replace(recu_tmp, chemin)
+            return recu
 
-    depot_id = await run_in_threadpool(depots.creer, current_user.id, nom, ecrire)
+        depot_id = await run_in_threadpool(depots.creer, current_user.id, nom, deplacer)
+    except BaseException:
+        # Envoi coupé, trop gros, illisible ou annulé : rien ne reste sur le disque.
+        if sortie is not None:
+            sortie.close()
+        try:
+            os.remove(recu_tmp)
+        except OSError:
+            pass
+        raise
 
     # L'aperçu de l'original se prépare pendant que l'utilisateur choisit sa
     # langue : la demande d'aperçu retrouvera la conversion en cache (même
-    # contenu, même verrou) au lieu de la lancer au clic.
+    # contenu, même verrou) au lieu de la lancer au clic. Le contenu est relu
+    # DANS le thread depuis le dépôt : la tâche ne retient aucun octet.
     if ext != "pdf":
+        chemin_depot = os.path.join(depots.DOSSIER, depot_id, "fichier")
+
+        # Un nouvel envoi du même compte remplace le précédent : la conversion
+        # encore en file de l'ancien fichier est abandonnée. Elle l'est aussi
+        # si le dépôt a disparu (expiré, supprimé) avant son tour.
+        remplace = threading.Event()
+        ancien = _conversions_par_compte.get(current_user.id)
+        _conversions_par_compte[current_user.id] = remplace
+        if ancien is not None:
+            ancien.set()
+
+        def abandon() -> bool:
+            return remplace.is_set() or not os.path.isfile(chemin_depot)
+
         async def convertir():
             try:
-                await asyncio.to_thread(convert_to_pdf_bytes, data, ext)
+                await preparer_apercu_async(chemin_depot, ext, abandon)
+            except ConversionAbandonnee as e:
+                logger.info(f"Aperçu préparé au dépôt : ignoré ({e}).")
             except Exception as e:
                 logger.warning(f"Aperçu préparé au dépôt : conversion échouée ({e}).")
+            finally:
+                if _conversions_par_compte.get(current_user.id) is remplace:
+                    del _conversions_par_compte[current_user.id]
         tache = asyncio.create_task(convertir())
         _conversions_depot.add(tache)
         tache.add_done_callback(_conversions_depot.discard)
 
-    return JSONResponse(content={"upload_id": depot_id, "taille": len(data)})
+    return JSONResponse(content={"upload_id": depot_id, "taille": recu})
 
 
 async def _fichier_recu(file: "UploadFile | None", upload_id: str,
-                        user: "User") -> tuple[str, bytes]:
+                        user: "User", request: "Request",
+                        db, chemin_pdf: bool = False) -> tuple[str, "bytes | str"]:
     """(nom, contenu) du fichier : relu depuis le dépôt (`upload_id`) ou reçu
     avec la requête (ancien envoi direct, gardé en repli). 410 si le dépôt a
-    expiré : le navigateur renvoie alors le fichier lui-même."""
+    expiré : le navigateur renvoie alors le fichier lui-même.
+
+    Avant de lire, la requête prend sa part du budget des lectures
+    (`memoire.lectures`), rendue une fois la réponse envoyée (middleware
+    `rendre_lectures`). Si elle doit attendre, elle rend d'abord sa connexion à
+    la base (commit : la session n'expire pas ses objets). 503 si l'attente
+    dépasse LECTURES_ATTENTE_MAX_S.
+
+    `chemin_pdf` : un PDF déposé est rendu par le CHEMIN du dépôt, sans être
+    lu ; l'appelant le lit à la demande (empreinte par morceaux, `fitz`)."""
     upload_id = upload_id if isinstance(upload_id, str) else ""
+    scope = getattr(request, "scope", None)
+    # Sans portée de requête, la part prise ne serait jamais rendue : on refuse
+    # plutôt que de lire hors budget en silence.
+    if not isinstance(scope, dict):
+        raise RuntimeError("_fichier_recu : requête sans portée, budget de lecture impossible.")
+    if upload_id:
+        connu = await run_in_threadpool(depots.taille, upload_id, user.id)
+        if connu is None:
+            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+        nom, octets = connu
+    else:
+        nom = getattr(file, "filename", "") or ""
+        octets = getattr(file, "size", 0) or 0
+    avant = db.commit if db is not None and hasattr(db, "commit") else None
+    try:
+        rendre = await memoire.lectures.prendre(memoire.besoin_lecture(nom, octets), avant)
+    except memoire.SaturationLecture as e:
+        raise HTTPException(status_code=503, detail="service_sature",
+                            headers={"Retry-After": str(e.attente)})
+    scope.setdefault("liberations", []).append(rendre)
+    if upload_id and chemin_pdf and nom.lower().endswith(".pdf"):
+        trouve = await run_in_threadpool(depots.fichier, upload_id, user.id)
+        if trouve is None:
+            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+        return trouve
     if upload_id:
         trouve = await run_in_threadpool(depots.lire, upload_id, user.id)
         if trouve is None:
-            raise HTTPException(status_code=410, detail="Fichier déposé introuvable ou expiré.")
+            raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
         return trouve
     if file is None or not hasattr(file, "read"):
         raise HTTPException(status_code=400, detail="Aucun fichier reçu.")
@@ -194,6 +375,7 @@ async def _fichier_recu(file: "UploadFile | None", upload_id: str,
 
 
 @router.post("/api/preview/pdf")
+@limite(LIMITE_APERCU_PDF)
 async def preview_pdf_endpoint(
     request: Request,
     file: UploadFile | None = File(None),
@@ -203,13 +385,14 @@ async def preview_pdf_endpoint(
     # elle ne « protège » rien. Sans JWT, cet endpoint était une ferme de
     # conversion LibreOffice ouverte à n'importe qui sur Internet.
     current_user: "User" = Depends(require_auth),
+    db: "AsyncSession" = Depends(get_db),
 ):
     """Convertit un document (DOCX/PPTX/TXT) en PDF pour l'aperçu côté client.
     Les PDF sont renvoyés tels quels. La conversion ne change pas le fichier
     téléchargeable, elle ne sert qu'à un rendu exact dans le viewer."""
     verify_api_key(x_api_key)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    filename, file_bytes = await _fichier_recu(file, upload_id, current_user, request, db)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté pour l'aperçu : .{ext}")
@@ -218,12 +401,78 @@ async def preview_pdf_endpoint(
         raise HTTPException(status_code=400, detail="Fichier trop volumineux pour l'aperçu.")
 
     try:
-        pdf_bytes = await asyncio.to_thread(convert_to_pdf_bytes, file_bytes, ext)
+        async with tour_conversion(file_bytes, ext) as tour_pris:
+            pdf_bytes = await asyncio.to_thread(
+                convert_to_pdf_bytes, file_bytes, ext, tour_pris=tour_pris)
     except Exception as e:
         logger.error(f"Conversion aperçu PDF échouée : {e}")
         raise HTTPException(status_code=500, detail="La conversion du PDF a échoué. Vérifiez que le fichier est un PDF valide et non corrompu.")
 
     return Response(content=pdf_bytes, media_type="application/pdf")
+
+
+# Le lecteur sonde la fiche toutes les 2 s et demande chaque page : le dépôt
+# n'est relu et haché qu'une fois (empreinte gardée par chemin, date et
+# taille, format du deck par empreinte), le contenu d'un dépôt ne change pas.
+
+async def _depot_pptx(upload_id: str, user: "User") -> str | None:
+    """Chemin du dépôt s'il est servi page par page (PPTX), None sinon.
+    410 si le dépôt a expiré ou appartient à un autre compte."""
+    trouve = await run_in_threadpool(depots.fichier, upload_id, user.id)
+    if trouve is None:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    nom, chemin = trouve
+    ext = nom.split(".")[-1].lower() if "." in nom else ""
+    try:
+        trop_gros = os.path.getsize(chemin) > MAX_FILE_SIZE
+    except OSError:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    return chemin if ext == "pptx" and not trop_gros else None
+
+
+_DEPOT_PERDU = "Fichier déposé introuvable ou expiré."
+
+
+def _fiche_du_depot(chemin: str) -> dict:
+    from app.services.office import fiche_du_chemin
+    try:
+        fiche = fiche_du_chemin(chemin)
+    except OSError:   # purgé entre la vérification et la lecture
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    return fiche if fiche is not None else {"entier": True}
+
+
+@router.get("/api/preview/pages")
+async def preview_pages_fiche(upload_id: str = Query(...),
+                              x_api_key: str = Header(None),
+                              current_user: "User" = Depends(require_auth)):
+    """Fiche de l'aperçu d'un fichier déposé, servi page par page (gros PPTX),
+    comme `/api/documents/{id}/original/pages`. `{"entier": true}` : le client
+    convertit d'un bloc par `/api/preview/pdf`. 410 : dépôt expiré."""
+    verify_api_key(x_api_key)
+    chemin = await _depot_pptx(upload_id, current_user)
+    fiche = {"entier": True} if chemin is None else await run_in_threadpool(_fiche_du_depot, chemin)
+    return JSONResponse(fiche, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/preview/pages/{n}")
+async def preview_page(n: int, request: Request, upload_id: str = Query(...),
+                       x_api_key: str = Header(None),
+                       current_user: "User" = Depends(require_auth)):
+    """PDF d'une page d'un fichier déposé, 404 tant qu'elle n'est pas prête."""
+    from app.services.office import empreinte_fichier, page_original
+    verify_api_key(x_api_key)
+    chemin = await _depot_pptx(upload_id, current_user)
+    if chemin is None:
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    try:
+        empreinte = await run_in_threadpool(empreinte_fichier, chemin)
+    except OSError:
+        raise HTTPException(status_code=410, detail=_DEPOT_PERDU)
+    data = await run_in_threadpool(page_original, empreinte, n)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    return await reponse_page_pdf(request, data)
 
 
 async def _save_document_for_user(user: "User | None", db: "AsyncSession",
@@ -306,18 +555,21 @@ def _analyse_images(file_bytes: bytes, ext: str):
 
 
 @router.post("/api/translate/analyse")
+@limite(LIMITE_APERCU_PDF)
 async def analyse_endpoint(
+    request: Request,
     file: UploadFile | None = File(None),
     upload_id: str = Form(""),
     x_api_key: str = Header(None),
     current_user: "User" = Depends(require_auth),
+    db: "AsyncSession" = Depends(get_db),
 ):
     """Compte les pages et les images du document, avant le lancement. Aucune
     image n'est lue ici : celles à texte le sont pendant la traduction, puis
     proposées au client (option D1). Ne traduit ni ne débite rien."""
     verify_api_key(x_api_key)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    filename, file_bytes = await _fichier_recu(file, upload_id, current_user, request, db)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté : .{ext}")
@@ -333,6 +585,8 @@ async def analyse_endpoint(
 
 
 @router.post("/api/translate")
+@limite(LIMITE_TRADUCTION)
+@_efface_brouillons
 async def translate_endpoint(
     request: Request,
     response: Response,
@@ -376,15 +630,32 @@ async def translate_endpoint(
     resume_of = resume_of if isinstance(resume_of, str) else ""
     jusqu_limite = jusqu_limite if isinstance(jusqu_limite, str) else ""
 
+    # Admission bornée, AVANT de lire le fichier et avant tout débit : une file
+    # pleine répond « réessayez dans N secondes » sans rien coûter à personne.
+    # Contrôle SOUPLE : il ne réserve pas de place, donc deux demandes
+    # simultanées peuvent le franchir ensemble et dépasser légèrement la limite
+    # avant leur `submit` ; c'est accepté, la file reste bornée à peu de chose près.
+    if current_user.plan != "admin":
+        attente = refus_admission(current_user.id)
+        if attente is not None:
+            logger.info("Traduction refusée (file saturée) : compte %s, "
+                        "réessayer dans %s s", current_user.id, attente)
+            raise HTTPException(status_code=503, detail="service_sature",
+                                headers={"Retry-After": str(attente)})
+
     quality = qualite_autorisee(quality, precise, current_user)
 
-    filename, file_bytes = await _fichier_recu(file, upload_id, current_user)
+    # Un PDF déposé reste sur le disque : il est lu à la demande, jamais chargé
+    # en entier (empreinte, comptage, original posé par lien dur).
+    filename, source = await _fichier_recu(file, upload_id, current_user, request, db,
+                                           chemin_pdf=True)
     ext = filename.split(".")[-1].lower() if "." in filename else ""
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Type non supporté : .{ext}")
 
-    if len(file_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail=f"Fichier trop volumineux ({len(file_bytes)/(1024*1024):.1f} Mo, max 100 Mo).")
+    taille = await _sur_le_depot(source, taille_source, source)
+    if taille > MAX_FILE_SIZE:
+        raise HTTPException(status_code=400, detail=f"Fichier trop volumineux ({taille/(1024*1024):.1f} Mo, max 100 Mo).")
 
     try:
         format_opts = json.loads(format_options) if format_options else {}
@@ -460,7 +731,7 @@ async def translate_endpoint(
         # Les quotas bêta Office ont leurs propres unités ; leur extraction
         # est déjà mesurée ci-dessous. Le comptage normal n'appelle aucune IA.
         nb_pages = (1 if beta_mode and ext in ("docx", "xlsx") else
-                    await run_in_threadpool(count_pages, file_bytes, ext))
+                    await _sur_le_depot(source, count_pages, source, ext))
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if pages_set and any(p < 1 or p > nb_pages for p in pages_set):
@@ -472,7 +743,7 @@ async def translate_endpoint(
         if pages_set and any(p < 1 or p > nb_pages for p in pages_set):
             raise HTTPException(400, "La sélection contient une page absente du document.")
         try:
-            beta_cost = (await run_in_threadpool(office_cost, file_bytes, ext)
+            beta_cost = (await run_in_threadpool(office_cost, source, ext)
                          if ext in ("docx", "xlsx") else BetaCost(ext, len(pages_set) if pages_set else nb_pages))
         except ValueError as exc:
             raise HTTPException(422, str(exc))
@@ -496,7 +767,7 @@ async def translate_endpoint(
     # Pages sans texte : lues par le moteur, une à une, pendant le travail. Toutes
     # restent visées et réservées ; la clôture rembourse celles qui ne se lisent
     # pas. Seule une panne du service se refuse dès l'envoi.
-    lisibles = pages_avec_texte(file_bytes, ext)
+    lisibles = await _sur_le_depot(source, pages_avec_texte, source, ext)
     scans: set[int] = set()
     if lisibles is not None:
         scans = (pages_set or set(range(1, nb_pages + 1))) - lisibles
@@ -553,6 +824,16 @@ async def translate_endpoint(
             anti_abus.set_cookie(rep, signals)
         return rep
 
+    # Empreinte et brouillon de l'original AVANT le verrou du compte : sur un
+    # gros fichier, ces deux passes sur les octets tenaient le verrou plusieurs
+    # secondes et faisaient attendre les autres demandes du même compte.
+    file_hash = await _sur_le_depot(source, get_file_hash, source)
+    job_dir, lang_dir = build_job_paths(file_hash, target_lang)
+    original_path = os.path.join(job_dir, f"original.{ext}")
+    brouillon = await _sur_le_depot(source, _preparer_original, original_path, source, taille)
+    if brouillon:
+        _BROUILLONS.get().append(brouillon)
+
     # Verrou pessimiste sur la ligne User : compter puis insérer est un
     # lire-puis-écrire. Sans lock, deux requêtes simultanées du même compte
     # liraient le même solde et passeraient toutes deux. Le lock tient jusqu'au
@@ -579,7 +860,6 @@ async def translate_endpoint(
     reprise = None
     if resume_of and not debug_mode:
         reprise = await db.get(Document, resume_of, with_for_update=True)
-        file_hash = get_file_hash(file_bytes)
         # Document archivé (sans stockage, plus de 30 jours) : refus explicite,
         # jamais une traduction neuve facturée en silence (étude Nouveautés §11).
         if (reprise is not None and reprise.user_id == locked.id
@@ -604,7 +884,8 @@ async def translate_endpoint(
                       + int(reglages_de(reprise).get("deja") or 0))
             if await beta.office_billed(db, reprise.id):
                 payees = total      # DOCX/XLSX bêta payé et écrit : tout est dû
-            faites_reprise = pages_faites(
+            faites_reprise = await run_in_threadpool(
+                pages_faites,
                 translation_path_for(_lang_dir, ext, pages_set, qsuffix),
                 ext, pages_set, total)
             deja_payees = min(payees, faites_reprise)
@@ -788,12 +1069,9 @@ async def translate_endpoint(
     ptok = pages_token(pages_set)
     psuffix = f"_{ptok}" if ptok else ""
 
-    file_hash = get_file_hash(file_bytes)
     safe_name = sanitize_filename(filename)
-    job_dir, lang_dir = build_job_paths(file_hash, target_lang)
     os.makedirs(lang_dir, exist_ok=True)
 
-    original_path = os.path.join(job_dir, f"original.{ext}")
     extraction_path = os.path.join(job_dir, f"extraction{psuffix}.json")
     # LA traduction persistante — la sortie DeepSeek, seule chose coûteuse à
     # reconstituer. Pour le PDF, c'est le JSON du moteur v2 (texte + décisions
@@ -829,7 +1107,7 @@ async def translate_endpoint(
         # traduction persistante, qui sert aussi de cache de reprise.
         partial_path = os.path.join(lang_dir, f"partial{qsuffix}{psuffix}_{job_id[:8]}.pdf")
         target = run_pdf_v2_job
-        job_args = (job_id, file_bytes, original_path, output_path,
+        job_args = (job_id, OriginalSurDisque(original_path), original_path, output_path,
                     output_filename, partial_path, translation_path, target_lang,
                     pages_set, debug_mode,
                     images_actives, current_user.id, budget, plafond)
@@ -839,7 +1117,7 @@ async def translate_endpoint(
         partial_path = os.path.join(lang_dir, f"partial{qsuffix}{psuffix}_{job_id[:8]}.pdf")
         is_admin = (current_user.plan == "admin")
         target = run_pptx_progressive_job
-        job_args = (job_id, file_bytes, original_path, output_path,
+        job_args = (job_id, OriginalSurDisque(original_path), original_path, output_path,
                     output_filename, partial_path, translation_path, target_lang,
                     pages_set, debug_mode, is_admin,
                     images_actives, current_user.id)
@@ -850,13 +1128,13 @@ async def translate_endpoint(
         # revendiquer. C'est l'AFFICHAGE qui est progressif, pas la traduction.
         partial_path = os.path.join(lang_dir, f"partial{qsuffix}{psuffix}_{job_id[:8]}.pdf")
         target = run_xlsx_progressive_job
-        job_args = (job_id, file_bytes, original_path, output_path,
+        job_args = (job_id, OriginalSurDisque(original_path), original_path, output_path,
                     output_filename, partial_path, translation_path, target_lang,
                     model, max_tokens, debug_mode,
                     images_actives, current_user.id)
     else:
         target = run_translation_job
-        job_args = (job_id, file_bytes, filename, ext, target_lang, format_opts,
+        job_args = (job_id, OriginalSurDisque(original_path), filename, ext, target_lang, format_opts,
                     job_dir, lang_dir, original_path, extraction_path,
                     translation_path, output_path, output_filename,
                     model, max_tokens, pages_set, debug_mode,
@@ -873,10 +1151,10 @@ async def translate_endpoint(
         # L'original est posé ICI, pas par le worker : un job mis en pause ou
         # annulé avant de démarrer doit rester reprenable, donc avoir son
         # original sur disque (la reprise le relit).
-        await run_in_threadpool(_sauver_original, original_path, file_bytes)
+        await _sur_le_depot(source, _poser_original, original_path, source, brouillon, taille)
         document_id = await _save_document_for_user(
                                       current_user, db, job_id, filename,
-                                      target_lang, original_path, len(file_bytes),
+                                      target_lang, original_path, taille,
                                       paid=doc_is_paid, page_count=pages_facturees,
                                       usages=usages, beta_charge=beta_charge,
                                       pages_libres=pages_libres,
@@ -903,8 +1181,14 @@ async def translate_endpoint(
     # Reposé après l'enregistrement : la suppression par un autre compte d'un
     # document de même empreinte a pu purger l'original entre-temps (sans effet
     # s'il est là). Le premier appel reste nécessaire : s'il échoue, aucun
-    # document n'est enregistré.
-    await run_in_threadpool(_sauver_original, original_path, file_bytes)
+    # document n'est enregistré. Son échec ici n'arrête plus la demande : le
+    # document est déjà débité, et un job jamais soumis le laisserait
+    # « translating » pour toujours. Soumis quand même, le job ne trouve pas
+    # l'original, se ferme en erreur et rembourse (`_relire_original`).
+    try:
+        await run_in_threadpool(_sauver_original, original_path, source, taille)
+    except Exception as e:
+        logger.error("Job %s : original non reposé (%s) : %s", job_id, original_path, e)
 
     # File de PRIORITÉ, plus de thread lancé à la volée : l'ordonnanceur place le
     # job selon le niveau du plan (admin > pro > starter > gratuit) et le fait
@@ -915,7 +1199,10 @@ async def translate_endpoint(
     if pages_set:
         scans &= pages_set
     file_travail = scheduler_scans if scans else scheduler
-    file_travail.submit(job_id, get_plan_priority(current_user.plan), target, job_args)
+    # La file ne retient que le chemin de l'original (déjà sur disque, posé plus
+    # haut) : les octets sont relus quand le job démarre.
+    file_travail.submit(job_id, get_plan_priority(current_user.plan),
+                        _relire_original(target), job_args)
 
     logger.info(f"Job {job_id} queued for '{filename}' -> {target_lang} "
                 f"(priorité {get_plan_priority(current_user.plan)})")
@@ -949,7 +1236,7 @@ async def translate_endpoint(
 
 
 @router.get("/api/translate/events/{job_id}")
-async def translation_events(job_id: str, token: str = ""):
+async def translation_events(job_id: str, token: str = "", depuis: int = 0):
     """SSE endpoint : émet les events de progression jusqu'à done/error/stopped.
 
     EventSource (navigateur) ne supporte pas les headers custom : le JWT passe
@@ -960,6 +1247,10 @@ async def translation_events(job_id: str, token: str = ""):
     client légitime. On répond 404 (pas 403) pour ne pas révéler l'existence
     du job. Le middleware ne journalise que le path, jamais la query : le
     token ne fuit pas dans les logs.
+
+    Chaque événement porte son numéro (`id:`). Une reconnexion passe le
+    dernier reçu en `?depuis=` et ne reçoit que la suite : rien n'est rejoué,
+    rien n'est perdu. Plusieurs connexions au même job lisent chacune tout.
     """
     try:
         payload = verify_access_token(token)
@@ -972,17 +1263,24 @@ async def translation_events(job_id: str, token: str = ""):
         raise HTTPException(status_code=404, detail="Job introuvable.")
 
     async def event_stream():
-        q: queue.Queue = job["q"]
+        journal = job["evenements"]
+        curseur = max(0, depuis)
+        dernier_signe = time.monotonic()
         while True:
             try:
-                # Lecture non-bloquante avec délai pour laisser respirer l'event loop
-                try:
-                    msg = q.get(timeout=0.2)
-                except queue.Empty:
-                    # Le client se RECONNECTE après une coupure : si le flux
-                    # coupé avait déjà consommé l'événement final, la file est
-                    # vide pour toujours. On le reconstitue depuis l'état du job.
-                    etat = job.get("state")
+                # Lecture NON bloquante : la pause se fait par `asyncio.sleep`,
+                # qui rend la main aux autres requêtes. Rien n'est retiré du
+                # journal : les autres connexions du job lisent la même chose.
+                # L'état est lu AVANT le journal : `done`, `error` et `arreter`
+                # posent l'état puis ajoutent l'événement final. Un état final
+                # lu ici garantit donc que tout ce qui le précède est déjà dans
+                # le journal lu juste après ; aucune page n'est sautée.
+                etat = job.get("state")
+                nouveaux = journal.depuis(curseur)
+                if not nouveaux:
+                    # Le client se RECONNECTE après la fin : l'événement final
+                    # est déjà derrière son curseur. On le reconstitue depuis
+                    # l'état du job.
                     if etat in ("done", "error", *STATUTS_ARRET):
                         fin = ({"type": "done", "filename": job.get("result_filename")}
                                if etat == "done" else
@@ -992,14 +1290,24 @@ async def translation_events(job_id: str, token: str = ""):
                                 "limite": bool(job.get("pause_limite"))})
                         yield f"data: {json.dumps(fin, ensure_ascii=False)}\n\n"
                         break
-                    yield ": keepalive\n\n"
-                    await asyncio.sleep(0.1)
+                    # Signe de vie au plus toutes les 15 s : assez pour que les
+                    # intermédiaires gardent la connexion ouverte.
+                    if time.monotonic() - dernier_signe >= 15:
+                        dernier_signe = time.monotonic()
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(0.2)
                     continue
 
-                data = json.dumps(msg, ensure_ascii=False)
-                yield f"data: {data}\n\n"
-
-                if msg.get("type") in ("done", "error", "stopped"):
+                dernier_signe = time.monotonic()
+                final = False
+                for numero, msg in nouveaux:
+                    curseur = numero
+                    data = json.dumps(msg, ensure_ascii=False)
+                    yield f"id: {numero}\ndata: {data}\n\n"
+                    if msg.get("type") in ("done", "error", "stopped"):
+                        final = True
+                        break
+                if final:
                     break
             except asyncio.CancelledError:
                 break
@@ -1066,10 +1374,29 @@ async def _droit_au_clair(job: dict, user: "User", db: AsyncSession) -> bool:
     return doc.user_id == user.id and _may_read_clear(user, doc)
 
 
+async def _filigrane_du_job(job: dict, user: "User",
+                            db: AsyncSession) -> tuple[bool, set | None]:
+    """Ce job doit-il être servi filigrané, et pour quelles pages ?
+
+    `cibles` : numéros 1-basés des pages à filigraner ; None = toutes. Même
+    règle pour `/partial` et les pages de l'aperçu page à page.
+    Liste d'AUTORISATION, pas de refus : un plan inconnu (valeur corrompue,
+    plan retiré du barème) est traité comme non payant. Document couvert avec
+    des pages libres : seules celles-ci sont filigranées."""
+    from app.api.documents import pages_filigranees
+    doc_id = job.get("document_id")
+    doc = await db.get(Document, doc_id) if doc_id else None
+    if doc is None or doc.user_id != user.id:
+        return not is_paid_plan(user.plan), job.get("pages")
+    return pages_filigranees(user, doc, job.get("pages"))
+
+
 @router.get("/api/translate/partial/{job_id}")
+@limite(LIMITE_SUIVI)
 async def translation_partial(job_id: str, x_api_key: str = Header(None),
                               current_user: "User" = Depends(require_auth),
-                              db: AsyncSession = Depends(get_db)):
+                              db: AsyncSession = Depends(get_db),
+                              request: Request = None):
     """PDF PARTIEL d'un job v2 en cours : contient les pages 1..k déjà
     traduites (réécrit atomiquement après chaque page). Le client le recharge
     à chaque événement `page done` pour afficher la traduction au fil de l'eau."""
@@ -1079,11 +1406,22 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     # Word : traduit d'un bloc, sans partiel au fil de l'eau. Une fois fini,
     # l'aperçu est la conversion PDF du résultat (filigranée plus bas).
     resultat = job.get("result_path") or ""
-    if ((not path or not os.path.exists(path)) and job.get("state") == "done"
+    if job.get("apercu_pages") and path:
+        # Aperçu page à page : le partiel entier n'existe pas sur disque, il
+        # est assemblé ici depuis les pages (gardé tant qu'aucune n'a changé).
+        # Liste relevée AVANT l'assemblage : jamais en avance sur lui.
+        pages_pretes = list(job.get("partial_pages") or [])
+        from app.services.progressive_preview import partiel_du_job
+        data = await run_in_threadpool(partiel_du_job, job, pages_pretes)
+        if data is None:
+            raise HTTPException(status_code=202, detail="Aucune page prête pour l'instant.")
+    elif ((not path or not os.path.exists(path)) and job.get("state") == "done"
             and resultat.lower().endswith(".docx") and os.path.exists(resultat)):
         from app.api.documents import _lire
         word = await run_in_threadpool(_lire, resultat)
-        data = await run_in_threadpool(convert_to_pdf_bytes, word, "docx")
+        async with tour_conversion(word, "docx") as tour_pris:
+            data = await run_in_threadpool(convert_to_pdf_bytes, word, "docx",
+                                           tour_pris=tour_pris)
         pages_pretes = None
     elif not path or not os.path.exists(path):
         raise HTTPException(status_code=202, detail="Aucune page prête pour l'instant.")
@@ -1106,15 +1444,12 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     # plan retiré du barème) est traité comme non payant. `== FREE_PLAN`
     # donnait l'inverse : tout ce qui n'était pas littéralement "free" passait.
     # Document couvert avec des pages libres : seules celles-ci sont filigranées.
-    from app.api.documents import pages_filigranees
-    doc_id = job.get("document_id")
-    doc = await db.get(Document, doc_id) if doc_id else None
-    if doc is None or doc.user_id != current_user.id:
-        filigrane, cibles = not is_paid_plan(current_user.plan), job.get("pages")
-    else:
-        filigrane, cibles = pages_filigranees(current_user, doc, job.get("pages"))
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
     if filigrane:
-        data = await run_in_threadpool(rasterize_for_trial, data, cibles)
+        # Place prise avant le thread : l'attente n'en occupe aucun.
+        async with memoire.rasterisation.place_async():
+            data = await run_in_threadpool(rasterize_for_trial, data, cibles,
+                                          portee=str(current_user.id))
 
     headers = {"Cache-Control": "no-store"}
     if pages_pretes is not None:
@@ -1124,10 +1459,116 @@ async def translation_partial(job_id: str, x_api_key: str = Header(None),
     return Response(content=data, media_type="application/pdf", headers=headers)
 
 
+def _dossier_pages(job: dict) -> str:
+    """Dossier des pages rendues d'un aperçu page à page (convention de
+    `ApercuParPage` : `<partiel>.pages/{n}.pdf`). 404 si le job n'en a pas."""
+    path = job.get("partial_path")
+    if not job.get("apercu_pages") or not path:
+        raise HTTPException(status_code=404, detail="Aucun aperçu page à page.")
+    return path + ".pages"
+
+
+def _page_filigranee(pages_pretes: list[int], filigrane: bool,
+                     cibles) -> list[int]:
+    """Parmi les pages prêtes, celles qui seront servies filigranées."""
+    if not filigrane:
+        return []
+    if cibles is None:
+        return list(pages_pretes)
+    voulues = {int(p) for p in cibles}
+    return [n for n in pages_pretes if n in voulues]
+
+
+@router.get("/api/translate/partial/{job_id}/pages")
+async def translation_partial_pages(job_id: str, x_api_key: str = Header(None),
+                                    current_user: "User" = Depends(require_auth),
+                                    db: AsyncSession = Depends(get_db)):
+    """Fiche de l'aperçu page à page : nombre de pages, format (points PDF),
+    pages prêtes et, parmi elles, celles servies filigranées."""
+    verify_api_key(x_api_key)
+    job = _job_of(job_id, current_user)
+    dossier = _dossier_pages(job)
+    fiche = job["apercu_pages"]
+    # Lue une seule fois : la liste peut grandir pendant la requête.
+    pretes = sorted(job.get("partial_pages") or [])
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
+    largeur, hauteur = fiche["taille"]
+    versions = await run_in_threadpool(_versions_pages, dossier, pretes)
+    # Une page sans fichier n'est pas servie : l'annoncer prête ferait
+    # échouer son affichage.
+    pretes = [n for n in pretes if str(n) in versions]
+    corps = {"total": fiche["total"], "largeur": largeur, "hauteur": hauteur,
+             "pretes": pretes, "versions": versions,
+             "filigranees": _page_filigranee(pretes, filigrane, cibles)}
+    if fiche.get("tailles"):
+        # Pages de formats différents (PDF) : celui de chaque page.
+        corps["tailles"] = fiche["tailles"]
+    return JSONResponse(corps, headers={"Cache-Control": "no-store"})
+
+
+def _versions_pages(dossier: str, pretes: list[int]) -> dict[str, int]:
+    """Version de chaque page prête = date de dernière écriture de son fichier
+    (ns) : une page refaite après coup (passe de cohérence) change de version,
+    le client sait qu'il doit la recharger. Une page dont le fichier a disparu
+    est ignorée. Bloquant : à appeler via `run_in_threadpool`."""
+    versions = {}
+    for n in pretes:
+        try:
+            versions[str(n)] = os.stat(os.path.join(dossier, f"{n}.pdf")).st_mtime_ns
+        except OSError:
+            continue
+    return versions
+
+
+def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
+    """Octets de la page à servir ; None si elle n'existe pas. Filigranée : on
+    sert `{n}.wm.pdf`, rastérisé au besoin (absent, ou plus ancien que la page).
+    Bloquant : à appeler via `run_in_threadpool`."""
+    from app.services.progressive_preview import ecrire_atomiquement
+    if not os.path.isfile(chemin):
+        return None
+    if not filigrane:
+        with open(chemin, "rb") as f:
+            return f.read()
+    filigranee = chemin[:-len(".pdf")] + ".wm.pdf"
+    # À date égale, on refait : la page a pu être réécrite dans la même
+    # unité de temps que son filigrane.
+    if (not os.path.isfile(filigranee)
+            or os.stat(filigranee).st_mtime_ns <= os.stat(chemin).st_mtime_ns):
+        with open(chemin, "rb") as f:
+            brut = f.read()
+        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None))
+    with open(filigranee, "rb") as f:
+        return f.read()
+
+
+@router.get("/api/translate/partial/{job_id}/pages/{n}")
+async def translation_partial_page(job_id: str, n: int, request: Request,
+                                   x_api_key: str = Header(None),
+                                   current_user: "User" = Depends(require_auth),
+                                   db: AsyncSession = Depends(get_db)):
+    """PDF d'UNE page déjà rendue d'un aperçu page à page. Plan d'essai : jamais
+    le clair, la page est rastérisée et filigranée (comme `/partial`)."""
+    verify_api_key(x_api_key)
+    job = _job_of(job_id, current_user)
+    dossier = _dossier_pages(job)
+    if n not in (job.get("partial_pages") or []):
+        raise HTTPException(status_code=404, detail="Page pas encore prête.")
+    filigrane, cibles = await _filigrane_du_job(job, current_user, db)
+    a_filigraner = n in _page_filigranee([n], filigrane, cibles)
+    data = await run_in_threadpool(
+        _lire_page_servie, os.path.join(dossier, f"{n}.pdf"), a_filigraner)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Page introuvable.")
+    return await reponse_page_pdf(request, data)
+
+
 @router.get("/api/translate/result/{job_id}")
+@limite(LIMITE_SUIVI)
 async def translation_result(job_id: str, x_api_key: str = Header(None),
                              current_user: "User" = Depends(require_auth),
-                             db: AsyncSession = Depends(get_db)):
+                             db: AsyncSession = Depends(get_db),
+                             request: Request = None):
     """Retourne le fichier traduit une fois le job terminé.
 
     TÉLÉCHARGEMENT RÉSERVÉ AUX PLANS PAYANTS (décision produit). Le verrou

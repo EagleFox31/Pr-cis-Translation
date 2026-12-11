@@ -36,6 +36,12 @@ import { useNouveautes } from '../hooks/useNouveautes';
 import { creerGesteMolette } from '../lib/molette';
 import type { TranslateConfig } from '../components/upload/TranslationSection';
 import { texteAvis } from '../lib/avis';
+import { SourcePages } from '../lib/apercuPages';
+import { useOngletVisible } from '../hooks/useSondage';
+import { ATTENTE_MAX_MS, prochainDelai } from '../services/sondage';
+
+/** Relecture d'un aperçu rouvert pendant sa traduction (base, ± hasard). */
+const SUIVI_MS = 3000;
 
 
 export default function Home() {
@@ -130,6 +136,31 @@ export default function Home() {
   // Échecs d'affilée PENDANT le suivi : un raté réseau ne doit pas figer
   // l'aperçu, mais un document disparu ne doit pas être redemandé sans fin.
   const echecsSuivi = useRef(0);
+  // Refus « revenez plus tard » (429/503) d'affilée pendant le suivi : ils ne
+  // coupent pas le suivi, ils l'espacent (lot 5, M7).
+  const saturesSuivi = useRef(0);
+  const [apercuSature, setApercuSature] = useState(false);
+  // Fin du `Retry-After` en cours (0 = aucun) : le retour sur l'onglet le respecte.
+  const pasAvantApercu = useRef(0);
+  // Onglet caché : la relance due attend le retour sur l'onglet.
+  const ongletVisible = useOngletVisible();
+  const relanceAuRetour = useRef(false);
+  /** Oublie le rythme du suivi : autre document, aperçu fermé, arrêt. */
+  const oublierRythmeSuivi = useCallback(() => {
+    saturesSuivi.current = 0;
+    pasAvantApercu.current = 0;
+    relanceAuRetour.current = false;
+    setApercuSature(false);
+  }, []);
+  useEffect(() => {
+    // Retour sur l'onglet pendant un suivi : relire tout de suite (le nouvel
+    // armement remplace la relance en attente), sauf `Retry-After` en cours.
+    if (!ongletVisible || !(relanceAuRetour.current || enSuivi.current || saturesSuivi.current > 0)) return;
+    relanceAuRetour.current = false;
+    const id = window.setTimeout(() => setPreviewPoll((n) => n + 1),
+      Math.max(0, pasAvantApercu.current - Date.now()));
+    return () => window.clearTimeout(id);
+  }, [ongletVisible]);
   // Document de la BIBLIOTHÈQUE en cours d'aperçu (null = traduction en direct,
   // qui reçoit ses pages par le flux et n'a rien à redemander).
   const [libraryDocId, setLibraryDocId] = useState<string | null>(null);
@@ -153,7 +184,7 @@ export default function Home() {
   const stream = useStreamingTranslation(user?.plan === 'free');
 
   // ---- Document library ----
-  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
+  const { documents, charge: bibliothequeChargee, erreur: bibliothequeErreur, ralenti: bibliothequeRalentie, refresh, saveDocument, getBlob, getPreviewBlob, getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal, getIllegiblePages, setIllegiblePages } = useDocumentLibrary();
 
   // Les droits du document viennent du serveur ; une mise à jour de la
   // bibliothèque après paiement doit aussi débloquer l'aperçu déjà ouvert.
@@ -276,15 +307,23 @@ export default function Home() {
       stream
         .start(file, targetLang, pages, debug, precise, onAccepted, coverOnly, beta, resumeOf, images, nbPages)
         .then((result) => {
-          setTranslatedBlob(result.blob);
+          // Aperçu : hors PDF, le flux garde l'aperçu PDF complet du serveur
+          // (`partialBlob`) ; y substituer le fichier final forçait une
+          // reconversion entière. Le téléchargement lit `stream.result`.
+          const finalPdf = result.filename.toLowerCase().endsWith('.pdf');
+          setTranslatedBlob(finalPdf || !result.apercu ? result.blob : null);
           setTranslatedIsPdf(false);   // le RÉSULTAT est au format d'origine
           setTranslatedFilename(result.filename);
           const ext = result.filename.split('.').pop()?.toLowerCase() ?? 'pdf';
-          saveDocument(result.blob, result.filename, {
-            originalName: file.name,
-            targetLang,
-            ext,
-          });
+          // Visiteur : la bibliothèque locale garde le fichier lui-même ; un
+          // aperçu par pages (0 octet, essai) n'est pas un fichier à garder.
+          if (user || result.blob.size > 0) {
+            saveDocument(result.blob, result.filename, {
+              originalName: file.name,
+              targetLang,
+              ext,
+            });
+          }
           // Le serveur a déjà appliqué le budget choisi (Bêta, forfait ou
           // pages achetées) : le nom du forfait ne décrit pas cette livraison.
           // Aperçu ouvert : la barre d'outils dit déjà « Traduction terminée ».
@@ -297,7 +336,7 @@ export default function Home() {
           refresh();
         });
     },
-    [stream, saveDocument, refresh, t],
+    [stream, saveDocument, refresh, t, user],
   );
 
   // ---- Library preview ----
@@ -331,6 +370,7 @@ export default function Home() {
       fullDocFor.current = null;
       enSuivi.current = false;
       echecsSuivi.current = 0;
+      oublierRythmeSuivi();
       setLibraryDocId(req.docId);
       setAdminDoc(null);
       setTraductionManquante(false);
@@ -352,7 +392,10 @@ export default function Home() {
       setSourceIsPdf(true);
       setSourceEnAttente(true);
       req.source.then((src) => {
-        if (fresh() && src) {
+        if (fresh() && src instanceof SourcePages) {
+          // Longue présentation : lue page par page par le lecteur.
+          setSelectedFile(new SourcePages(req.filename, src.chemin, src.requete, src.repli));
+        } else if (fresh() && src) {
           setSelectedFile(new File([src], req.filename, { type: 'application/pdf' }));
         } else if (fresh()) {
           setSourceManquante(true);
@@ -454,7 +497,7 @@ export default function Home() {
       handleLibraryPreview({
         docId: doc.id, paid: doc.paid, filename: doc.filename, ext: doc.ext,
         enCours: doc.status === 'translating',
-        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true),
+        source: prendreSource(doc.id) ?? getOriginalBlob(doc.id, true, doc.ext),
       });
     }
   }, [demande, documents, bibliothequeChargee, navigate, location.pathname, handleRetry, handleLibraryPreview, getOriginalBlob, t]);
@@ -515,6 +558,7 @@ export default function Home() {
     if (!libraryDocId || !showPreview) {
       // Plus d'aperçu de bibliothèque : le suivi en cours n'a plus d'objet.
       enSuivi.current = false; echecsSuivi.current = 0;
+      oublierRythmeSuivi();
       setSuiviBiblio(null);
       return;
     }
@@ -550,12 +594,21 @@ export default function Home() {
 
     const token = ++pageToken.current;
     let relance: ReturnType<typeof setTimeout> | undefined;
-    if (!enSuivi.current) setPreviewLoading(true);
+    // Relance du suivi : rythme de `services/sondage.ts`, rien tant que
+    // l'onglet est caché (la relance part au retour).
+    const relancer = (delai: number) => {
+      relance = setTimeout(() => {
+        if (document.visibilityState === 'hidden') { relanceAuRetour.current = true; return; }
+        setPreviewPoll((n) => n + 1);
+      }, delai);
+    };
+    // Pas de chargeur remis à chaque relance après un refus : il clignoterait.
+    if (!enSuivi.current && saturesSuivi.current === 0) setPreviewLoading(true);
     const echec = () => {
       if (pageToken.current !== token) return;
       if (enSuivi.current && echecsSuivi.current < 3) {
         echecsSuivi.current += 1;
-        relance = setTimeout(() => setPreviewPoll((n) => n + 1), 3000);
+        relancer(prochainDelai(SUIVI_MS, echecsSuivi.current));
       } else {
         enSuivi.current = false;
         echecsSuivi.current = 0;
@@ -569,6 +622,19 @@ export default function Home() {
         // demandée avant écrase la page rapide demandée après.
         if (pageToken.current !== token) return;
         if (!res) { echec(); return; }
+        if (res.sature !== undefined) {
+          // Le serveur demande d'attendre : on garde l'état affiché (ou le
+          // chargement, à la première lecture) et on espace, sans compter un
+          // échec qui couperait le suivi.
+          saturesSuivi.current += 1;
+          setApercuSature(true);
+          pasAvantApercu.current = res.sature ? Date.now() + Math.min(ATTENTE_MAX_MS, res.sature * 1000) : 0;
+          relancer(prochainDelai(SUIVI_MS, saturesSuivi.current, res.sature));
+          return;
+        }
+        saturesSuivi.current = 0;
+        pasAvantApercu.current = 0;
+        setApercuSature(false);
         if (res.missing) {
           enSuivi.current = false;
           setSuiviBiblio(null);
@@ -593,7 +659,7 @@ export default function Home() {
           // traduit (rien en cache, ça change) et on redemande jusqu'au rendu
           // final — sans quoi l'aperçu restait figé sur le premier état.
           if (res.blob) { setTranslatedBlob(res.blob); setTranslatedIsPdf(true); }
-          relance = setTimeout(() => setPreviewPoll((n) => n + 1), 3000);
+          relancer(prochainDelai(SUIVI_MS, 0));
           return;
         }
         if (!res.blob) return;
@@ -722,7 +788,10 @@ export default function Home() {
     // le blob local contiendrait les pages voilées.
     if (isTrialMode) { versTarifs(); return; }
     const frais = id ? await getBlob(id).catch(() => undefined) : undefined;
-    const blob = frais ?? stream.result?.blob ?? translatedBlob;
+    // Aperçu par pages (0 octet) : ce n'est pas un fichier téléchargeable.
+    const blob = [frais, stream.result?.blob, translatedBlob].find((b) => b && b.size > 0);
+    // Résultat refusé (402) : seul l'aperçu existe, le fichier s'achète.
+    if (!blob && stream.result) { versTarifs(); return; }
     if (blob && translatedFilename) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1086,6 +1155,7 @@ export default function Home() {
         documents={documents}
         loading={!bibliothequeChargee}
         erreur={bibliothequeErreur}
+        ralenti={bibliothequeRalentie}
         onRefresh={refresh}
         onPreview={handleLibraryPreview}
         onDelete={deleteDocument}
@@ -1128,6 +1198,7 @@ export default function Home() {
           translationError={stream.error}
           translationNotice={fluxDuDoc && (stream.notice || stream.isTranslating) ? stream.notice
             : docBiblio && STATUTS_REPRENABLES.includes(docBiblio.status) ? t(`story.stopped_${docBiblio.status}`)
+            : apercuSature && libraryDocId ? t('library.service_busy')
             : texteAvis(docBiblio?.avis, t)}
           limitReached={stream.limitReached}
           creditsNeeded={stream.creditsNeeded}
