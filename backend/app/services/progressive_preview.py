@@ -39,7 +39,9 @@ s'accumulent et partent par lots — le système glisse de lui-même vers le ré
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
+import threading
 import time
 from typing import Callable
 
@@ -173,17 +175,25 @@ class ProgressivePreview:
             return sortie.tobytes()
 
 
-def ecrire_atomiquement(chemin: str, donnees: bytes) -> None:
-    """Écrit sans jamais exposer un fichier à moitié écrit.
+def ecrire_atomiquement(chemin: str, donnees: "bytes | str") -> None:
+    """Écrit sans jamais exposer un fichier à moitié écrit. `donnees` : le
+    contenu, ou le chemin d'un fichier à copier (disque à disque, sans le
+    charger).
 
     Un lecteur (`/partial`) peut arriver à tout instant : sans le passage par un
     temporaire et le renommage, il lirait un PDF tronqué et le signalerait comme
     corrompu.
     """
-    tmp = chemin + ".tmp"
+    # Temporaire propre à chaque écrivain : deux envois identiques visent le
+    # même dossier de job ; un nom commun ferait disparaître le temporaire de
+    # l'un sous le renommage de l'autre (FileNotFoundError, réponse 500).
+    tmp = f"{chemin}.{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns()}.tmp"
     try:
-        with open(tmp, "wb") as f:
-            f.write(donnees)
+        if isinstance(donnees, str):
+            shutil.copyfile(donnees, tmp)
+        else:
+            with open(tmp, "wb") as f:
+                f.write(donnees)
         # Windows : remplacement refusé tant qu'un lecteur ou l'antivirus tient
         # le fichier. L'aperçu se rattrapera à l'écriture suivante ; il ne doit
         # pas faire échouer la traduction.
@@ -193,6 +203,9 @@ def ecrire_atomiquement(chemin: str, donnees: bytes) -> None:
                 return
             except PermissionError:
                 time.sleep(0.1)
+        # Toujours refusé : l'appelant doit le savoir (un original absent ne
+        # passe pas pour posé), et le temporaire ne doit pas rester.
+        raise PermissionError(f"Remplacement refusé : {chemin}")
     except BaseException:
         # Disque plein : le temporaire à moitié écrit ne doit pas rester.
         try:

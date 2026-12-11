@@ -21,7 +21,7 @@ import time
 import zipfile
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import racine  # noqa: F401  -- met backend/ sur le chemin
 
@@ -57,7 +57,8 @@ def main():
     try:
         with patch.object(depots, "DOSSIER", dossier), \
              patch("app.api.translate.convert_to_pdf_bytes",
-                   side_effect=lambda data, ext: b"PDF:" + data) as conv:
+                   side_effect=lambda data, ext, **_: b"PDF:" + data), \
+             patch("app.api.translate.preparer_apercu_async", new=AsyncMock()) as prep:
             # Dépôt : un identifiant, un dossier sur le disque.
             r = client.post("/api/upload?nom=rapport.pdf", content=PDF,
                             headers={**CLE, "Content-Type": "application/octet-stream"})
@@ -67,11 +68,16 @@ def main():
             assert os.path.isdir(os.path.join(dossier, depot_id))
 
             # Un PDF n'a pas de conversion préparée ; un PowerPoint, si.
-            assert not conv.called
+            assert not prep.called
             r = client.post("/api/upload?nom=slides.pptx", content=PPTX,
                             headers={**CLE, "Content-Type": "application/octet-stream"})
             assert r.status_code == 200, r.text
-            assert conv.call_args.args == (PPTX, "pptx"), conv.call_args
+            # La conversion préparée part en tâche de fond : elle démarre peu après.
+            for _ in range(50):
+                if prep.called:
+                    break
+                time.sleep(0.02)
+            assert prep.call_args.args[1] == "pptx", prep.call_args
 
             # Aperçu par identifiant : seul `upload_id` part, le contenu est relu.
             r = client.post("/api/preview/pdf", data={"upload_id": depot_id}, headers=CLE)

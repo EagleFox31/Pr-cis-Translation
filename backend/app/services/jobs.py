@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import queue
+from collections import deque
 import re
 import threading
 import time
@@ -142,6 +142,44 @@ class ArretDemande(BaseException):
         self.mode = mode
 
 
+class JournalEvenements:
+    """Événements d'un job, numérotés, lus par autant de connexions qu'il faut.
+
+    Une file à consommateur unique perdait des événements dès que deux
+    connexions lisaient le même job : une reconnexion pendant que l'ancienne
+    connexion lisait encore, ou un second onglet. Ici, rien n'est retiré à la
+    lecture : chaque connexion garde son propre curseur (le dernier numéro
+    reçu). La borne garde la mémoire d'un très long job sous contrôle ; une
+    connexion en retard au-delà reprend au plus ancien gardé, l'état de chaque
+    page restant juste par `page_states`.
+    """
+
+    BORNE = 5000
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._evenements: deque[dict] = deque(maxlen=self.BORNE)
+        self._dernier = 0          # numéro du dernier événement ajouté
+
+    def ajouter(self, evenement: dict) -> int:
+        with self._lock:
+            self._dernier += 1
+            self._evenements.append(evenement)
+            return self._dernier
+
+    def dernier(self) -> int:
+        with self._lock:
+            return self._dernier
+
+    def depuis(self, numero: int) -> list[tuple[int, dict]]:
+        """Événements de numéro > `numero`, dans l'ordre, avec leur numéro."""
+        with self._lock:
+            premier = self._dernier - len(self._evenements) + 1
+            debut = max(numero + 1, premier)
+            return [(n, self._evenements[n - premier])
+                    for n in range(debut, self._dernier + 1)]
+
+
 class JobManager:
     """Table des travaux en cours, et leur report en base."""
 
@@ -158,7 +196,7 @@ class JobManager:
             self._jobs[job_id] = {
                 "state": "pending",
                 "created_at": time.time(),
-                "q": queue.Queue(),
+                "evenements": JournalEvenements(),
                 "result_path": None,
                 "result_filename": None,
                 "partial_path": None,   # PDF v2 : fichier partiel (pages prêtes)
@@ -252,7 +290,7 @@ class JobManager:
                 # depuis la bibliothèque le relit pour savoir où en est chaque page.
                 with self._lock:
                     job.setdefault("page_states", {})[int(payload["page"])] = payload["status"]
-            job["q"].put({"type": event_type, **payload})
+            job["evenements"].ajouter({"type": event_type, **payload})
 
     def pages_etat(self, job: dict) -> tuple[list[int], dict[int, str]]:
         """(pages réellement traduites dans le partiel, état de chaque page).
@@ -306,7 +344,7 @@ class JobManager:
             job["result_filename"] = filename
             job["state"] = "done"
             job["finished_at"] = time.time()
-            job["q"].put({"type": "done", "filename": filename})
+            job["evenements"].ajouter({"type": "done", "filename": filename})
         self.sync_status(job_id, "done",
                          translated_path=translation_path or result_path)
 
@@ -316,7 +354,7 @@ class JobManager:
             job["error"] = message
             job["state"] = "error"
             job["finished_at"] = time.time()
-            job["q"].put({"type": "error", "message": message})
+            job["evenements"].ajouter({"type": "error", "message": message})
         self.sync_status(job_id, "error")
 
     # ── Arrêt demandé (pause / annulation) ───────────────────────────────
@@ -376,8 +414,8 @@ class JobManager:
         if job:
             job["state"] = mode
             job["finished_at"] = time.time()
-            job["q"].put({"type": "stopped", "mode": mode,
-                          "limite": bool(job.get("pause_limite"))})
+            job["evenements"].ajouter({"type": "stopped", "mode": mode,
+                                       "limite": bool(job.get("pause_limite"))})
 
     # ── Report en base ───────────────────────────────────────────────────
     def _document_id(self, job_id: str) -> str | None:

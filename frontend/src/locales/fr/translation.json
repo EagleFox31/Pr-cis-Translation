@@ -144,12 +144,15 @@
     "btn_structure": "Analyser la structure",
     "cta_hint": "Choisissez un document pour commencer.",
     "upload_progress": "Envoi du fichier : {{pct}} %",
+    "upload_retry": "Serveur très sollicité : l’envoi reprendra tout seul d’ici {{secondes}} s.",
     "translating": "Traduction en cours…",
     "download": "Télécharger",
     "new_translation": "Nouvelle traduction",
     "error_too_large": "Fichier trop volumineux. Maximum 100 Mo.",
     "error_unsupported": "Format non pris en charge. Utilisez PDF, DOCX, PPTX, XLSX ou TXT.",
     "error_default": "Une erreur est survenue",
+    "service_busy": "Le service est très sollicité en ce moment. Réessayez dans {{minutes}} min.",
+    "rate_limited": "Trop de demandes en peu de temps. Réessayez dans {{minutes}} min.",
     "free_limit_device": "Les pages offertes ne sont pas disponibles pour ce compte sur cet appareil. Vous pouvez acheter des pages pour continuer.",
     "error_translation_failed": "La traduction a échoué. Réessayez ou contactez le support.",
     "queued_ahead_one": "En file d’attente : {{count}} document devant le vôtre.",
@@ -293,6 +296,7 @@
     "ext_text": "Texte",
     "close": "Fermer",
     "load_error": "Impossible de charger vos documents.",
+    "service_busy": "Le service est très sollicité en ce moment. Le suivi se met à jour un peu moins souvent.",
     "retranslate": "Traduire à nouveau"
   },
   "pricing": {
@@ -1607,5 +1611,9 @@
   "seo": {
     "home_title": "Précis Translator — Traduction PDF, Word et documents | Trigenys",
     "home_description": "Traduction de documents PDF, Word, PowerPoint et Excel, avec aperçu et conservation de la mise en page."
+  },
+  "server_errors": {
+    "rate_limited": "Trop de demandes en peu de temps. Réessayez dans un instant.",
+    "service_busy": "Le service est très sollicité en ce moment. Réessayez dans quelques minutes."
   }
 }
