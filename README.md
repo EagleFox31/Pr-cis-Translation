@@ -133,6 +133,7 @@ aperçus non-PDF.
 | [`docs/etude-analyse-images-extension.md`](docs/etude-analyse-images-extension.md) | Étude : analyse des images visibles avant l'accord, seules les traduisibles sont annoncées |
 | [`docs/etude-vitesse-images-extension.md`](docs/etude-vitesse-images-extension.md) | Étude : vitesse des images de l'extension (effacement allégé, 2 images à la fois, cache 30 jours) |
 | [`docs/etude-traduction-auto-extension.md`](docs/etude-traduction-auto-extension.md) | Étude : traduction automatique de l'extension (fenêtre popup, « toujours » par site, raccourci, proposition par détection de langue) |
+| [`docs/etude-traduction-video-extension.md`](docs/etude-traduction-video-extension.md) | Étude : vidéos dans l'extension — sous-titres traduits même sans sous-titres d'origine, voix traduite payante (marché, coûts, dépôts open source) |
 | [`docs/etude-apercu-admin.md`](docs/etude-apercu-admin.md) | Étude : aperçu admin d'un gros document (une seule conversion, bouton original, copie ouvrable, Journal des erreurs et lenteurs) |
 | [`docs/etude-nouveautes.md`](docs/etude-nouveautes.md) | Étude : page Nouveautés, fenêtre à la connexion (accueil puis « depuis votre dernière visite »), abonnement e-mail |
 | [`docs/etude-deconnexion-oom.md`](docs/etude-deconnexion-oom.md) | Étude : serveur tué par manque de mémoire (détection des images par tuiles, une à la fois) et déconnexion pendant le redémarrage |
