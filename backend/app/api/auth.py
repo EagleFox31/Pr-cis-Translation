@@ -35,6 +35,7 @@ from app.core.security import (
 # rien ne casse. Le plafond est par IP.
 from app.rate_limit import rate_limit_decorator
 from app.services import anti_abus, turnstile
+from app.services.nouveautes import langue_de
 from app.services.usage import usage_summary
 from app.core.email import EmailIndisponible, send_verification_email
 
@@ -218,7 +219,7 @@ async def register(request: Request, response: Response, body: EmailBody,
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Cet email est déjà utilisé.")
 
-    user = User(email=email, name=body.name)
+    user = User(email=email, name=body.name, langue=langue_de(langue))
     db.add(user)
     await db.commit()
     await db.refresh(user)
@@ -249,7 +250,7 @@ async def login(request: Request, response: Response, body: EmailBody,
         # Inscription implicite
         anti_abus.reject_disposable(email)
         await turnstile.require(request, body.turnstile_token)
-        user = User(email=email, name=body.name)
+        user = User(email=email, name=body.name, langue=langue_de(langue))
         db.add(user)
         await db.commit()
         await db.refresh(user)
@@ -303,7 +304,7 @@ async def register_password(request: Request, response: Response, body: Password
         raise HTTPException(status_code=409, detail="Un compte existe déjà pour cet email.")
 
     if user is None:
-        user = User(email=email, name=body.name)
+        user = User(email=email, name=body.name, langue=langue_de(langue))
         db.add(user)
     user.password_hash = hash_password(body.password)
     await db.commit()
@@ -546,7 +547,8 @@ async def verify_email_code(request: Request, response: Response, body: VerifyCo
 @router.post("/google")
 @rate_limit_decorator("5/minute")
 async def google_auth(body: GoogleBody, db: AsyncSession = Depends(get_db), *,
-                      request: Request, response: Response):
+                      request: Request, response: Response,
+                      langue: str | None = Depends(langue_ui)):
     """Connexion/inscription via Google OAuth."""
     import google.auth.transport.requests
     from google.oauth2 import id_token
@@ -597,6 +599,7 @@ async def google_auth(body: GoogleBody, db: AsyncSession = Depends(get_db), *,
             name=name,
             avatar_url=picture,
             email_verified=True,
+            langue=langue_de(langue),
         )
         db.add(user)
         await db.commit()
