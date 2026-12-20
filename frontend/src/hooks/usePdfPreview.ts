@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
 import { authHeader } from '../services/api';
-import { depotDe, postAvecFichier } from '../services/depot';
+import { depotDe, postAvecFichier, reessayerSiSature } from '../services/depot';
 import i18n from '../i18n';
 import { ApercuPages, SourcePages, type FicheOriginal } from '../lib/apercuPages';
+import { messageServeur } from '../lib/erreurServeur';
 
 // Pas de valeur de repli : une clé écrite ici part dans le dépôt, et le repli
 // rendait l'oubli de `VITE_API_KEY` invisible — tout marchait avec la clé
@@ -10,7 +11,7 @@ import { ApercuPages, SourcePages, type FicheOriginal } from '../lib/apercuPages
 const API_KEY = import.meta.env.VITE_API_KEY || '';
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
-async function convertToPdf(data: Blob, ext: string): Promise<Blob> {
+async function convertToPdf(data: Blob, ext: string, signal: AbortSignal): Promise<Blob> {
   // Déjà un PDF → rien à convertir.
   if (ext === 'pdf') return data;
 
@@ -18,12 +19,15 @@ async function convertToPdf(data: Blob, ext: string): Promise<Blob> {
   // original déjà déposé n'est pas renvoyé : son identifiant suffit.
   // `authHeader()` obligatoire : le backend exige désormais une session pour
   // convertir (la clé d'API est publique, elle ne protège rien à elle seule).
-  const res = await postAvecFichier(`${API_BASE}/api/preview/pdf`, data, `preview.${ext}`, () => {}, {
+  // `signal` : un fichier remplacé abandonne sa conversion et ses relances,
+  // qui sinon occupaient le budget de lecture du serveur pour un aperçu jeté.
+  const res = await reessayerSiSature(() => postAvecFichier(`${API_BASE}/api/preview/pdf`, data, `preview.${ext}`, () => {}, {
     headers: { 'X-API-Key': API_KEY, ...authHeader() },
-  });
+    signal,
+  }), signal);
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.detail || 'Conversion PDF pour l\u2019aperçu échouée');
+    throw new Error(messageServeur(err, 'Conversion PDF pour l\u2019aperçu échouée'));
   }
   return res.blob();
 }
@@ -103,6 +107,7 @@ export function usePdfPreview(
       let apercu: ApercuPages | null = null;
       let minuterie: ReturnType<typeof setTimeout> | undefined;
       let echecs = 0;
+      const ctrl = new AbortController();
       const montrer = (pdf: Blob) => { setSourcePdf(pdf); setSourceLoading(false); };
       const signaler = (err: unknown) => {
         if (!active) return;
@@ -113,7 +118,7 @@ export function usePdfPreview(
       // Le PDF entier : document non découpé, conversion en échec ou fiche
       // illisible avant la première page.
       const entier = () => {
-        const repli = source instanceof SourcePages ? source.repli() : convertToPdf(source, ext);
+        const repli = source instanceof SourcePages ? source.repli() : convertToPdf(source, ext, ctrl.signal);
         return repli.then((pdf) => {
           if (!active) return;
           if (!pdf) throw new Error('Original introuvable');
@@ -145,6 +150,7 @@ export function usePdfPreview(
       relancer();
       return () => {
         active = false;
+        ctrl.abort();
         clearTimeout(minuterie);
         (apercu as ApercuPages | null)?.detruire();
       };
@@ -168,7 +174,8 @@ export function usePdfPreview(
     setSourceLoading(true);
     setError(null);
 
-    convertToPdf(source, ext)
+    const ctrl = new AbortController();
+    convertToPdf(source, ext, ctrl.signal)
       .then((pdf) => {
         if (!active) return;
         sourceCacheRef.current = { blob: source, pdf };
@@ -182,7 +189,7 @@ export function usePdfPreview(
         setError(err instanceof Error ? err.message : 'Erreur de conversion source');
       });
 
-    return () => { active = false; };
+    return () => { active = false; ctrl.abort(); };
   }, [source, ext]);
 
   // ── Traduction ─────────────────────────────────────────────────────────
@@ -208,7 +215,8 @@ export function usePdfPreview(
     setTranslatedPdf(null);     // panneau traduit → placeholder spinner
     setError(null);
 
-    convertToPdf(translated, tgtExt)
+    const ctrl = new AbortController();
+    convertToPdf(translated, tgtExt, ctrl.signal)
       .then((pdf) => {
         if (!active) return;
         setTranslatedPdf(pdf);
@@ -219,7 +227,7 @@ export function usePdfPreview(
         setError(err instanceof Error ? err.message : 'Erreur de conversion traduction');
       });
 
-    return () => { active = false; };
+    return () => { active = false; ctrl.abort(); };
   }, [translated, tgtExt]);
 
   // `loading` ne vaut true que quand la SOURCE n'est pas prête : c'est le

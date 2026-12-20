@@ -45,6 +45,12 @@ from app.api.documents import (                           # noqa: E402
     STORAGE_BASE, download_document, preview_document,
 )
 
+# Ces routes sont appelées en direct, sans requête HTTP : la limite de débit
+# (qui en exige une) est coupée ici ; test_limite_debit la couvre.
+from app.rate_limit import limiter as _limiter  # noqa: E402
+if _limiter is not None:
+    _limiter.enabled = False
+
 _eng = create_async_engine(DATABASE_URL, poolclass=NullPool)
 async_session = async_sessionmaker(_eng, class_=AsyncSession,
                                    expire_on_commit=False)
@@ -120,12 +126,12 @@ async def run():
             # 1. On EMPOISONNE délibérément le cache comme le faisait l'aperçu :
             #    un PDF écrit sous la clé du document PPTX.
             render_cache.store_render(_fake_pdf_bytes(), ctx["trad"],
-                                       render_cache.marque_polices())
-            assert render_cache.cache_valid(ctx["trad"]), \
+                                       render_cache.marque_polices(), ext="pptx")
+            assert render_cache.cache_valid(ctx["trad"], "pptx"), \
                 "le cache empoisonné devrait être considéré valide (préparation du test)"
 
             # 2. Téléchargement : DOIT rendre le PPTX natif (PK…), jamais le PDF.
-            res = await download_document(ctx["doc_id"], user=user, db=db)
+            res = await racine.lu(await download_document(ctx["doc_id"], user=user, db=db))
             head = bytes(res.body[:4])
             ok("DOWNLOAD  PPTX : rend un ZIP natif (PK), pas le PDF du cache",
                head[:2] == b"PK", f"head={head!r}")
@@ -134,7 +140,7 @@ async def run():
                f"head={bytes(res.body[:5])!r}")
 
             # 3. Aperçu : DOIT rester un PDF (c'est son rôle), cache réutilisé.
-            res = await preview_document(ctx["doc_id"], user=user, db=db)
+            res = await racine.lu(await preview_document(ctx["doc_id"], user=user, db=db))
             ok("PREVIEW  PPTX : rend bien un PDF",
                bytes(res.body[:5]).startswith(b"%PDF"),
                f"head={bytes(res.body[:5])!r}")
