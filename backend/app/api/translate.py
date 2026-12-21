@@ -216,7 +216,7 @@ async def upload_document_endpoint(
 
     try:
         depot_id = await run_in_threadpool(
-            depots.creer, current_user.id, doc.original_name, ecrire)
+            depots.creer, current_user.id, doc.original_name, ecrire, [doc.id])
     except FileNotFoundError:
         raise HTTPException(status_code=410, detail="Original indisponible.")
     return JSONResponse(content={"upload_id": depot_id, "taille": taille["octets"]})
@@ -949,6 +949,10 @@ async def translate_endpoint(
         # en mémoire, sans document ni worker, jusqu'au ménage.
         jobs.forget(job_id)
         raise
+    # Le dépôt vivra autant que ce document : « Relancer » supprime ensuite
+    # l'ancien, et les relances suivantes reprennent ce même dépôt.
+    if document_id and isinstance(upload_id, str) and upload_id:
+        await run_in_threadpool(depots.rattacher, upload_id, current_user.id, document_id)
     # Reposé après l'enregistrement : la suppression par un autre compte d'un
     # document de même empreinte a pu purger l'original entre-temps (sans effet
     # s'il est là). Le premier appel reste nécessaire : s'il échoue, aucun

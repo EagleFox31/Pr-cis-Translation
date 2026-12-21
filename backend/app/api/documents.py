@@ -20,7 +20,7 @@ from sqlalchemy import select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import TRANSLATIONS_DIR, logger
-from app.services import avis_document, beta, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage, vol_unique
+from app.services import avis_document, beta, depots, extension, images_document, ocr_pages, render_cache, stockage, translation_runner, usage, vol_unique
 from app.services.beta_meter import BetaCost
 from app.models.plans import get_plan_priority
 from app.services.scheduler import etat_file, scheduler_scans
@@ -1150,6 +1150,10 @@ async def delete_document(
     racine = await _racine_orpheline(db, original_path)
     if racine and stockage.purger_racine(racine):
         purged = 1
+    # Les dépôts faits depuis ce document (« Relancer », « Traduire à
+    # nouveau ») tiennent l'original par un lien dur : ils partent aussi,
+    # sauf s'ils servent encore un autre document.
+    await run_in_threadpool(depots.oublier_document, user.id, doc_id)
 
     return {"message": "Document supprimé.", "storage_freed": charge,
             "files_purged": purged}
