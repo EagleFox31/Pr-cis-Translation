@@ -59,18 +59,19 @@ async def _supprimer(db, doc: Document) -> None:
     """Même effet que la suppression par le client : quota rendu, puis
     fichiers du job effacés s'ils ne servent plus à personne."""
     from app.api.documents import _racine_orpheline
-    from app.services import stockage
+    from app.services import depots, stockage
 
     user = await db.get(User, doc.user_id)
     if user is not None:
         user.storage_used = max(0, (user.storage_used or 0) - (doc.storage_charged or 0))
-    original_path = doc.original_path
+    original_path, doc_id, user_id = doc.original_path, doc.id, doc.user_id
     await db.delete(doc)
     # Commit AVANT le comptage des références : sinon la ligne se compte elle-même.
     await db.commit()
     racine = await _racine_orpheline(db, original_path)
     if racine:
         stockage.purger_racine(racine)
+    depots.oublier_document(user_id, doc_id)
 
 
 async def rappeler_et_purger(db, now: datetime | None = None) -> dict[str, int]:

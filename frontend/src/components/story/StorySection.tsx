@@ -63,7 +63,7 @@ interface StorySectionProps {
   /** Ouvre le paiement à la page pour `n` pages. */
   onBuyPages?: (pages: number) => void;
   /** Achat des pages libres d'un document déjà traduit (ligne sous l'aperçu). */
-  onBuyLibres?: (pages: number) => void;
+  onBuyLibres?: (pages: number) => void | Promise<unknown>;
   /** Pages déjà couvertes par le solde, si on peut ne traduire qu'elles. */
   pagesCovered?: number | null;
   /** Motif du refus à afficher au-dessus de l'achat (pages offertes refusées
@@ -97,6 +97,9 @@ interface StorySectionProps {
   onPageChange: (p: number) => void;
   onDownload: () => void;
   onDownloadOriginal?: () => void;
+  /** Documents sur lesquels les actions de la barre se réservent (état partagé avec la bibliothèque). */
+  actionDocId?: string | null;
+  actionOriginalId?: string | null;
   onRetranslate?: () => void;
   onPagesLoaded: (n: number) => void;
   onLibraryOpen?: () => void;
@@ -158,6 +161,8 @@ export default function StorySection({
   onPageChange,
   onDownload,
   onDownloadOriginal,
+  actionDocId,
+  actionOriginalId,
   onRetranslate,
   onPagesLoaded,
   onLibraryOpen,
@@ -288,7 +293,7 @@ export default function StorySection({
         ) : (
           <div className="content-viewer w-full flex-1 pr-[8px]">
             <h2 className="sr-only">
-              Interface de prévisualisation de traduction de document côte-à-côte
+              {t('story.sr_title')}
             </h2>
 
             {queuePosition !== null && <QueueBanner ahead={queuePosition} eta={queueEta} />}
@@ -305,7 +310,7 @@ export default function StorySection({
               </p>
             )}
             {translationError && !creditsNeeded && (
-              <div style={{
+              <div role="alert" style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: '12px',
@@ -377,22 +382,24 @@ export default function StorySection({
                       (p) => p.page === pageNo && p.motif === 'hors_selection');
                     const blanche = !illisible && !horsSel && !!scanPages?.blanches.includes(pageNo);
                     const neutre = !!horsSel || blanche;
+                    const etatPage = illisible ? t(`viewer.scan.thumb_${illisible.choix ?? 'pending'}`)
+                      : horsSel ? t(`viewer.scan.thumb_hs_${horsSel.choix ?? 'pending'}`)
+                      : blanche ? t('viewer.scan.thumb_blanche')
+                      : isReady && nonPayee ? t('story.page_ready_unpaid')
+                      : isReady ? t('story.page_ready', 'Page traduite')
+                      : status === 'ocr' ? t('story.page_ocr')
+                      : status === 'ocr_attente' ? t('story.page_ocr_waiting')
+                      : inProgress ? t('story.page_progress', 'Traduction en cours…')
+                      : t('story.page_waiting', 'En attente');
                     return (
-                      <div
+                      <button
+                        type="button"
                         key={i}
                         className="thumb"
                         onClick={() => onPageChange(pageNo)}
-                        title={
-                          illisible ? t(`viewer.scan.thumb_${illisible.choix ?? 'pending'}`)
-                          : horsSel ? t(`viewer.scan.thumb_hs_${horsSel.choix ?? 'pending'}`)
-                          : blanche ? t('viewer.scan.thumb_blanche')
-                          : isReady && nonPayee ? t('story.page_ready_unpaid')
-                          : isReady ? t('story.page_ready', 'Page traduite')
-                          : status === 'ocr' ? t('story.page_ocr')
-                          : status === 'ocr_attente' ? t('story.page_ocr_waiting')
-                          : inProgress ? t('story.page_progress', 'Traduction en cours…')
-                          : t('story.page_waiting', 'En attente')
-                        }
+                        title={etatPage}
+                        aria-label={t('story.thumb_label', { n: pageNo, etat: etatPage })}
+                        aria-current={isCurrent ? 'page' : undefined}
                       >
                         <div
                           className="thumb-frame"
@@ -485,7 +492,7 @@ export default function StorySection({
                           )}
                         </div>
                         <div className="thumb-num">{pageNo}</div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -511,6 +518,8 @@ export default function StorySection({
                     onBack={onBack}
                     onDownload={onDownload}
                     onDownloadOriginal={onDownloadOriginal}
+                    actionDocId={actionDocId}
+                    actionOriginalId={actionOriginalId}
                     onRetranslate={onRetranslate}
                     onToggleFocus={onToggleFocus}
                     onStop={onStop}

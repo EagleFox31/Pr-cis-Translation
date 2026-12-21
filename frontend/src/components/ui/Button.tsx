@@ -14,6 +14,7 @@
  * `index.css` (bloc « Primitives d'interface »), où le navigateur les gère.
  */
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import { Loader2 } from 'lucide-react';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -26,15 +27,18 @@ interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'chi
   block?: boolean;
   /** Affiche un indicateur et désactive le bouton — sans changer sa largeur. */
   loading?: boolean;
+  /** Libellé affiché à la place du texte normal pendant `loading` (« Préparation… »). */
+  loadingLabel?: ReactNode;
   /** Icône à gauche du libellé. */
   icon?: ReactNode;
   children?: ReactNode;
 }
 
 export default function Button({
-  variant = 'primary', size = 'md', block, loading, icon,
+  variant = 'primary', size = 'md', block, loading, loadingLabel, icon,
   children, className, disabled, ...rest
 }: ButtonProps) {
+  const { t } = useTranslation();
   const classes = [
     'ui-btn', `ui-btn--${variant}`, `ui-btn--${size}`,
     block ? 'ui-btn--block' : '',
@@ -42,11 +46,14 @@ export default function Button({
   ].filter(Boolean).join(' ');
 
   return (
-    <button className={classes} disabled={disabled || loading} {...rest}>
+    <button className={classes} disabled={disabled || loading}
+      aria-busy={loading ? true : undefined} {...rest}>
       {loading
         ? <Loader2 size={15} strokeWidth={2.4} className="ui-spin" aria-hidden />
         : icon}
-      {children}
+      {loading && loadingLabel ? loadingLabel : children}
+      {/* Région vive présente d'avance : le changement d'état est annoncé. */}
+      <span className="sr-only" aria-live="polite">{loading ? t('common.preparing_status') : ''}</span>
     </button>
   );
 }

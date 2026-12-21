@@ -120,6 +120,7 @@ export default function LanguagePicker({ value, onChange, ext, disabled }: Langu
     <div ref={ref} style={{ position: 'relative' }}>
       <button
         type="button"
+        className="lang-picker-btn"
         onClick={() => !disabled && setIsOpen((v) => !v)}
         disabled={disabled}
         aria-haspopup="listbox"
@@ -140,7 +141,6 @@ export default function LanguagePicker({ value, onChange, ext, disabled }: Langu
           display: 'flex',
           alignItems: 'center',
           gap: '9px',
-          outline: 'none',
           boxShadow: isOpen ? '0 0 0 3px rgba(37,99,235,0.10)' : 'none',
           transition: 'border-color 0.15s, box-shadow 0.15s',
         }}

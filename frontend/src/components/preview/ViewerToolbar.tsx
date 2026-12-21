@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft, ZoomIn, ZoomOut, ChevronLeft, ChevronRight,
@@ -8,9 +8,11 @@ import {
 } from 'lucide-react';
 
 import type { StopMode } from '../../hooks/useStreamingTranslation';
+import { useActionDocument } from '../../hooks/useActionDocument';
 
 import { baseCode } from '../../lib/languages';
 import ProgressBar from '../ui/ProgressBar';
+import { showToast } from '../ui/Toast';
 import { openSupport } from '../support/supportBus';
 
 // Le badge de langue passait par une table `LANG_LABELS` codée à la main —
@@ -57,6 +59,10 @@ interface ViewerToolbarProps {
   /** Admin regardant le document d'un client : en garder une copie à son nom. */
   onCopy?: () => void;
   copyBusy?: boolean;
+  /** Document de la traduction affichée : son état d'action est partagé avec la bibliothèque. */
+  actionDocId?: string | null;
+  /** Document dont on télécharge l'original (peut différer : traduction lancée depuis un autre). */
+  actionOriginalId?: string | null;
 }
 
 export default function ViewerToolbar({
@@ -85,8 +91,21 @@ export default function ViewerToolbar({
   demarrage = false,
   onCopy,
   copyBusy = false,
+  actionDocId = null,
+  actionOriginalId = null,
 }: ViewerToolbarProps) {
   const { t } = useTranslation();
+  // Même état que les cartes du document : un téléchargement lancé d'un côté
+  // se voit de l'autre, un second clic est ignoré.
+  const { action: actionTrad, lancer } = useActionDocument(actionDocId);
+  const { action: actionOrig } = useActionDocument(actionOriginalId);
+  // Traduction et original peuvent être le même document : la roue ne tourne
+  // que sur le bouton de l'action lancée ; l'autre est seulement grisé (son
+  // clic serait ignoré tant que l'action en cours n'est pas finie).
+  const tradBloquee = actionTrad !== null && actionTrad !== 'arret';
+  const origBloque = actionOrig !== null && actionOrig !== 'arret';
+  const tradOccupee = tradBloquee && actionTrad !== 'original';
+  const origOccupe = actionOrig === 'original';
   // Arrêt demandé : le serveur finit d'abord la page en cours, ce qui peut
   // prendre quelques secondes. On le dit, et on bloque un second clic.
   const [arret, setArret] = useState<StopMode | null>(null);
@@ -94,8 +113,39 @@ export default function ViewerToolbar({
   const demanderArret = (mode: StopMode) => {
     if (!onStop || arret) return;
     setArret(mode);
-    onStop(mode).catch(() => setArret(null));
+    lancer('arret', async () => { await onStop(mode); return true; })
+      .then((ok) => { if (!ok) setArret(null); })
+      .catch(() => setArret(null));
   };
+
+  // Annuler est définitif : un premier clic ne fait que demander confirmation.
+  // Pause n'en a pas besoin, elle se reprend.
+  const [confirmerArret, setConfirmerArret] = useState(false);
+  const idConfirmation = useId();
+  const ancreArret = useRef<HTMLSpanElement>(null);
+  const boutonAnnuler = useRef<HTMLButtonElement>(null);
+  const boutonContinuer = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (!isTranslating || arret) setConfirmerArret(false); }, [isTranslating, arret]);
+  useEffect(() => {
+    if (!confirmerArret) return;
+    boutonContinuer.current?.focus();
+    const clic = (e: MouseEvent) => {
+      if (!ancreArret.current?.contains(e.target as Node)) setConfirmerArret(false);
+    };
+    // Échap = Continuer ; capté ici pour ne pas sortir de l'aperçu en même temps.
+    const echap = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setConfirmerArret(false);
+      boutonAnnuler.current?.focus();
+    };
+    document.addEventListener('mousedown', clic);
+    document.addEventListener('keydown', echap, true);
+    return () => {
+      document.removeEventListener('mousedown', clic);
+      document.removeEventListener('keydown', echap, true);
+    };
+  }, [confirmerArret]);
 
   const pct = numPages > 0 ? Math.round((doneCount / numPages) * 100) : 0;
   const isComplete = !isTranslating && doneCount > 0 && doneCount >= numPages;
@@ -267,16 +317,42 @@ export default function ViewerToolbar({
               >
                 <Pause size={15} strokeWidth={2.2} />
               </button>
-              <button
-                onClick={() => demanderArret('cancel')}
-                disabled={!!arret}
-                className="tb-btn ghost"
-                aria-label={t('viewer.cancel', 'Annuler la traduction')}
-                title={t('viewer.cancel', 'Annuler la traduction')}
-                style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
-              >
-                <X size={15} strokeWidth={2.2} />
-              </button>
+              <span ref={ancreArret} className="stop-ancre"
+                onBlur={(e) => {
+                  // Le focus part ailleurs (Tab) : la question se retire d'elle-même.
+                  if (confirmerArret && !e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setConfirmerArret(false);
+                  }
+                }}>
+                <button
+                  ref={boutonAnnuler}
+                  onClick={() => setConfirmerArret((v) => !v)}
+                  disabled={!!arret}
+                  className="tb-btn ghost"
+                  aria-label={t('viewer.cancel', 'Annuler la traduction')}
+                  aria-haspopup="dialog"
+                  aria-expanded={confirmerArret}
+                  title={t('viewer.cancel', 'Annuler la traduction')}
+                  style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+                >
+                  <X size={15} strokeWidth={2.2} />
+                </button>
+                {confirmerArret && (
+                  <div role="alertdialog" aria-labelledby={idConfirmation} className="stop-confirm">
+                    <p id={idConfirmation}>{t('library.stop_confirm_question')}</p>
+                    <div className="stop-confirm-actions">
+                      <button type="button" className="tb-btn danger"
+                        onClick={() => { setConfirmerArret(false); demanderArret('cancel'); }}>
+                        {t('library.stop_confirm')}
+                      </button>
+                      <button type="button" ref={boutonContinuer} className="tb-btn"
+                        onClick={() => { setConfirmerArret(false); boutonAnnuler.current?.focus(); }}>
+                        {t('library.stop_continue')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </span>
             </>
           )}
         </div>
@@ -333,9 +409,10 @@ export default function ViewerToolbar({
           className="tb-btn ghost"
           aria-label={t('library.retranslate')}
           title={t('library.retranslate')}
-          style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px' }}
         >
-          <Languages size={15} strokeWidth={2.2} />
+          <Languages size={15} strokeWidth={2.2} aria-hidden="true" />
+          <span className="docbar-texte" aria-hidden="true">{t('library.retranslate')}</span>
         </button>
       )}
 
@@ -345,11 +422,17 @@ export default function ViewerToolbar({
         <button
           onClick={onDownloadOriginal}
           className="tb-btn ghost"
+          disabled={origBloque}
+          aria-busy={origOccupe || undefined}
           aria-label={t('viewer.download_original', 'Télécharger l’original')}
-          title={t('viewer.download_original', 'Télécharger l’original')}
-          style={{ display: 'flex', alignItems: 'center', padding: '6px' }}
+          title={origOccupe ? t('common.preparing') : t('viewer.download_original', 'Télécharger l’original')}
+          style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px' }}
         >
-          <FileDown size={15} strokeWidth={2.2} />
+          {origOccupe
+            ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
+            : <FileDown size={15} strokeWidth={2.2} />}
+          {origOccupe && <span className="docbar-libelle" aria-hidden="true">{t('common.preparing')}</span>}
+          <span className="sr-only" aria-live="polite">{origOccupe ? t('common.preparing_status') : ''}</span>
         </button>
       )}
 
@@ -359,12 +442,15 @@ export default function ViewerToolbar({
       <button
         onClick={onDownload}
         className="tb-btn ghost"
-        disabled={!canDownload}
+        disabled={!canDownload || tradBloquee}
+        aria-busy={tradOccupee || undefined}
         aria-label={t('viewer.download', 'Télécharger la traduction')}
         title={
-          canDownload
-            ? t('viewer.download', 'Télécharger la traduction')
-            : t('viewer.download_wait', 'Disponible à la fin de la traduction')
+          tradOccupee
+            ? t('common.preparing')
+            : canDownload
+              ? t('viewer.download', 'Télécharger la traduction')
+              : t('viewer.download_wait', 'Disponible à la fin de la traduction')
         }
         style={{
           display: 'flex', alignItems: 'center', gap: '6px',
@@ -372,7 +458,13 @@ export default function ViewerToolbar({
           cursor: canDownload ? 'pointer' : 'not-allowed',
         }}
       >
-        <Download size={15} strokeWidth={2.2} />
+        {tradOccupee
+          ? <Loader2 size={15} strokeWidth={2.2} className="ui-spin" aria-hidden="true" />
+          : <Download size={15} strokeWidth={2.2} />}
+        <span className="docbar-texte" aria-hidden="true">
+          {tradOccupee ? t('common.preparing') : t('viewer.download', 'Télécharger la traduction')}
+        </span>
+        <span className="sr-only" aria-live="polite">{tradOccupee ? t('common.preparing_status') : ''}</span>
       </button>
     </div>
   );
@@ -397,7 +489,12 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
   }, [edition]);
   const valider = () => {
     const n = Number(saisie);
-    if (saisie && Number.isInteger(n) && n >= 1 && n <= numPages) onPageChange(n);
+    if (saisie && Number.isInteger(n) && numPages > 0) {
+      const page = Math.min(Math.max(n, 1), numPages);
+      onPageChange(page);
+      // Une page hors du document mène à la plus proche, et on le dit.
+      if (page !== n) showToast('info', t('viewer.page_clamped', { count: numPages, page }));
+    }
     setSaisie(null);
   };
   return (
@@ -407,6 +504,7 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
         onClick={() => onPageChange(Math.max(1, currentPage - 1))}
         disabled={currentPage <= 1}
         aria-label={t('viewer.prev_page', 'Page précédente')}
+        title={t('viewer.prev_page', 'Page précédente')}
       >
         <ChevronLeft size={14} strokeWidth={2.4} />
       </button>
@@ -450,6 +548,7 @@ function PageNav({ className, currentPage, numPages, onPageChange }: {
         onClick={() => onPageChange(Math.min(numPages, currentPage + 1))}
         disabled={currentPage >= numPages}
         aria-label={t('viewer.next_page', 'Page suivante')}
+        title={t('viewer.next_page', 'Page suivante')}
       >
         <ChevronRight size={14} strokeWidth={2.4} />
       </button>

@@ -379,19 +379,19 @@ def run() -> int:
         marque = render_cache.marque_polices()
         polices.Resolveur([loc], os.path.join(tmp, "c14"),
                           Catalogue(panne=True)).resoudre("Gamma-Regular")
-        render_cache.store_render(b"%PDF-degrade", trad, marque)
-        degrade_absent = render_cache.cache_valid(trad) is None
-        render_cache.store_render(b"%PDF-sain", trad, render_cache.marque_polices())
+        render_cache.store_render(b"%PDF-degrade", trad, marque, ext="pdf")
+        degrade_absent = render_cache.cache_valid(trad, "pdf") is None
+        render_cache.store_render(b"%PDF-sain", trad, render_cache.marque_polices(), ext="pdf")
         ok("CACHE RENDU  dégradé (panne réseau) : non écrit ; sain : écrit",
-           degrade_absent and render_cache.cache_valid(trad) is not None,
+           degrade_absent and render_cache.cache_valid(trad, "pdf") is not None,
            f"{degrade_absent}")
         # Traduction complétée pendant le rendu : il lui manque des pages.
-        os.remove(render_cache.cache_valid(trad))
+        os.remove(render_cache.cache_valid(trad, "pdf"))
         avant = render_cache.mtime_de(trad)
         os.utime(trad, (avant + 5, avant + 5))
-        render_cache.store_render(b"%PDF-perime", trad, render_cache.marque_polices(), avant)
+        render_cache.store_render(b"%PDF-perime", trad, render_cache.marque_polices(), avant, ext="pdf")
         ok("CACHE RENDU  traduction modifiée pendant le rendu : non écrit",
-           render_cache.cache_valid(trad) is None)
+           render_cache.cache_valid(trad, "pdf") is None)
 
         # ── 15. Polices du système ignorées sauf demande explicite ────────────
         systeme = set(polices._repertoires_systeme())

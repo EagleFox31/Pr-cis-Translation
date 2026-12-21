@@ -21,6 +21,7 @@ from app.services.stockage import (                           # noqa: E402
 )
 
 V = "v9.9.9"
+VERSIONS = {"pdf": V, "pptx": "pptx-9.9.9", "docx": "docx-9.9.9"}
 
 
 def _ecrire(path: str, taille: int = 10, age_s: float = 0) -> str:
@@ -62,11 +63,22 @@ def run() -> int:
         trad_orph_vieille = _ecrire(j("cccc2222dddd", "de", "pages_p1.json"), age_s=vieux)
         rendu_orph_vieille = _ecrire(j("cccc2222dddd", "de", f"pages_p1.json.render.{V}.pdf"))
         trad_orph_recente = _ecrire(j("cccc2222dddd", "it", "pages.json"))
+        # M3 : un rendu Office porte le nom du moteur de SON format.
+        trad_office = _ecrire(j("cccc2222dddd", "es", "translated.json"))
+        office_ok = _ecrire(j("cccc2222dddd", "es", "translated.json.render.pptx-9.9.9.pdf"))
+        office_vieux = _ecrire(j("cccc2222dddd", "es", "translated.json.render.pptx-0.0.1.pdf"))
+        office_nom_pdf = _ecrire(j("cccc2222dddd", "es", f"translated.json.render.{V}.pdf"))
+        reprise_office = _ecrire(j("cccc2222dddd", "es", "reprise_translated.json"))
+        reprise_ok = _ecrire(j("cccc2222dddd", "es", "reprise_translated.json.render.docx-9.9.9.pdf"))
+        reprise_pdf_ok = _ecrire(j("cccc2222dddd", "en", "reprise_pages_debug.json"))
+        reprise_pdf_rendu = _ecrire(j("cccc2222dddd", "en", f"reprise_pages_debug.json.render.{V}.pdf"))
+        pdf_nom_office = _ecrire(j("cccc2222dddd", "en", "pages_debug.json.render.pptx-9.9.9.pdf"))
         # Ce qui n'est PAS une racine de job.
         hors = [_ecrire(j("_previews", "abc.pdf")),
                 _ecrire(j("_test_x", "original.pdf"))]
 
-        compte = balayer_magasin({orig, trad}, V, magasin=magasin)
+        compte = balayer_magasin({orig, trad, trad_office, reprise_office, reprise_pdf_ok},
+                                 VERSIONS, magasin=magasin)
 
         ok("ORPHELIN  la racine sans référence part ENTIÈRE",
            not os.path.exists(j("aaaa1111bbbb")))
@@ -76,6 +88,15 @@ def run() -> int:
         ok("PÉRIMÉ  rendu d'une autre version du moteur effacé",
            not os.path.exists(rendu_vieux))
         ok("PÉRIMÉ  rendu à moitié écrit (.tmp) effacé", not os.path.exists(rendu_tmp))
+        ok("M3  rendu Office de la version COURANTE de son moteur gardé",
+           os.path.isfile(office_ok) and os.path.isfile(reprise_ok))
+        ok("M3  rendu PDF d'une reprise gardé", os.path.isfile(reprise_pdf_rendu))
+        ok("M3  rendu Office d'une ancienne version de son moteur effacé",
+           not os.path.exists(office_vieux))
+        ok("M3  ancien rendu Office nommé d'après le moteur PDF effacé",
+           not os.path.exists(office_nom_pdf))
+        ok("M3  rendu d'une traduction PDF nommé d'après un moteur Office effacé",
+           not os.path.exists(pdf_nom_office))
         ok("PÉRIMÉ  rendu dont la traduction a disparu effacé",
            not os.path.exists(rendu_sans_trad))
         ok("JOB  sorties de job (pdf, pptx, partiel) effacées",
@@ -91,6 +112,26 @@ def run() -> int:
            not os.path.exists(j("cccc2222dddd", "fr"))
            and not os.path.exists(j("cccc2222dddd", "de")))
         ok("COMPTE  octets libérés comptés", compte["octets"] > 0, str(compte))
+
+        # M3 : seule la version du moteur PDF change, les aperçus Office restent ;
+        # une montée du moteur DOCX n'efface que les rendus DOCX.
+        m3 = j("eeee3333ffff")
+        o3 = _ecrire(os.path.join(m3, "original.pptx"))
+        t3 = _ecrire(os.path.join(m3, "en", "translated.json"))
+        r3 = _ecrire(os.path.join(m3, "en", "translated.json.render.pptx-9.9.9.pdf"))
+        p3 = _ecrire(os.path.join(m3, "en", "pages.json"))
+        rp3 = _ecrire(os.path.join(m3, "en", f"pages.json.render.{V}.pdf"))
+        d3 = _ecrire(os.path.join(m3, "en", "translated.json.render.docx-9.9.9.pdf"))
+        balayer_magasin({o3, t3, p3},
+                        {"pdf": "v10.0.0", "pptx": "pptx-9.9.9", "docx": "docx-10.0.0"},
+                        magasin=magasin)
+        ok("M3  moteur PDF mis à jour : l'aperçu PPTX reste, l'aperçu PDF part",
+           os.path.isfile(r3) and not os.path.exists(rp3))
+        ok("M3  moteur DOCX mis à jour : seul le rendu DOCX part",
+           not os.path.exists(d3) and os.path.isfile(r3))
+        ok("M3  table des versions incomplète : le balayage ne plante pas",
+           balayer_magasin({o3, t3}, {"pptx": "pptx-9.9.9"}, magasin=magasin) is not None
+           and os.path.isfile(r3))
 
         # Sans aucune référence connue, rien n'est jamais considéré cité :
         # c'est à l'APPELANT de ne pas balayer s'il n'a pas pu lire la base

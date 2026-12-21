@@ -364,6 +364,7 @@ export default function TranslationSection({
                           </label>
                           <input
                             id="pages"
+                            className="champ-pages"
                             type="text"
                             inputMode="numeric"
                             value={pages}
@@ -376,7 +377,6 @@ export default function TranslationSection({
                               padding: '7px 10px', borderRadius: '8px',
                               border: '1px solid var(--gray-300)', background: 'var(--white)',
                               fontSize: '13px', fontFamily: 'inherit', color: 'var(--gray-800)',
-                              outline: 'none',
                             }}
                           />
                           <span id="pages-hint" className="masque-visuel">
@@ -429,14 +429,16 @@ export default function TranslationSection({
           whileHover={ready ? { scale: 1.01 } : {}}
           whileTap={ready ? { scale: 0.99 } : {}}
           disabled={!ready}
+          aria-busy={isTranslating || undefined}
           style={{
             width: '100%',
             display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '9px',
             padding: '14px', borderRadius: '12px', border: 'none',
             background: ready
               ? 'linear-gradient(135deg, var(--blue) 0%, #1d4ed8 100%)'
-              : 'var(--gray-300)',
-            color: 'white', fontWeight: 600, fontSize: '14px', fontFamily: 'inherit',
+              : 'var(--gray-200)',
+            // Désactivé : #475569 sur --gray-200 (#e2e8f0), contraste 6,1:1.
+            color: ready ? 'white' : '#475569', fontWeight: 600, fontSize: '14px', fontFamily: 'inherit',
             cursor: ready ? 'pointer' : 'not-allowed',
             boxShadow: ready ? '0 4px 16px rgba(37,99,235,0.28)' : 'none',
             transition: 'background 0.2s, box-shadow 0.2s',
@@ -473,7 +475,9 @@ export default function TranslationSection({
             marginTop: '8px', fontSize: '11.5px', color: 'var(--gray-500)',
           }}>
             <Loader2 size={12} strokeWidth={2} />
-            {t('story.upload_progress', { pct: depot.pct, defaultValue: 'Envoi du fichier : {{pct}} %' })}
+            {depot.attente
+              ? t('story.upload_retry', { secondes: depot.attente, defaultValue: 'Serveur très sollicité : l’envoi reprendra tout seul d’ici {{secondes}} s.' })
+              : t('story.upload_progress', { pct: depot.pct, defaultValue: 'Envoi du fichier : {{pct}} %' })}
           </span>
         )}
         {!file && !isTranslating && (

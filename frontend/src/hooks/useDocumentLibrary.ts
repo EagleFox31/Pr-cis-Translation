@@ -1,10 +1,13 @@
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { useAuth } from '../contexts/AuthContext';
 import api, { authFetch } from '../services/api';
 import i18n from '../i18n';
+import { SourcePages } from '../lib/apercuPages';
 import { showToast } from '../components/ui/Toast';
 import type { PageStatus } from './useStreamingTranslation';
 import type { Avis } from '../lib/avis';
+import { useSondage } from './useSondage';
+import { estSature, issueDe, lireRetryAfter, type IssueSondage } from '../services/sondage';
 
 /** Le serveur refuse l'accès à un document archivé (plus de 30 jours, compte
  *  sans stockage) par un 403 `stockage_requis`. On le dit à l'utilisateur au
@@ -18,7 +21,17 @@ export async function signalerStockageRequis(res: Response): Promise<boolean> {
     return false;
   }
   showToast('error', i18n.t('library.storage_required'));
+  stockageSignale = true;
   return true;
+}
+
+let stockageSignale = false;
+/** Vrai si « stockage requis » a été affiché depuis le dernier appel : l'appelant
+ *  n'ajoute pas alors un second message d'erreur pour le même échec. */
+export function consommerSignalStockage(): boolean {
+  const v = stockageSignale;
+  stockageSignale = false;
+  return v;
 }
 
 /** Réponse de `/preview`. `pretes` / `etats` ne sont remplis que pour un
@@ -33,6 +46,20 @@ export interface PreviewResult {
   attente?: FileAttente | null;
   /** 404 : la traduction n'existe plus sur le serveur. */
   missing?: boolean;
+  /** 429/503 : le serveur demande d'attendre ; `Retry-After` en secondes, ou
+   *  null s'il n'en donne pas. Absent pour toute autre réponse. */
+  sature?: number | null;
+}
+
+/** Lecture refusée : le statut et `Retry-After` servent au rythme du suivi. */
+export class ErreurLecture extends Error {
+  readonly status: number;
+  readonly retryAfter: number | null;
+  constructor(status: number, retryAfter: number | null) {
+    super(`lecture refusée ${status}`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
 }
 
 /** Place d'un document dans la file d'attente du serveur. */
@@ -162,6 +189,9 @@ function toMeta(d: any): DocMeta {
 
 const LS_LEGACY = 'precis_doc_library';
 
+/** Temps laissé pour annuler une suppression avant qu'elle parte au serveur. */
+export const DELAI_ANNULATION_MS = 5000;
+
 /**
  * Bibliothèque de documents.
  *
@@ -172,7 +202,16 @@ const LS_LEGACY = 'precis_doc_library';
  */
 export function useDocumentLibrary() {
   const { user, refreshUser } = useAuth();
-  const [documents, setDocuments] = useState<DocMeta[]>([]);
+  const [tousDocuments, setDocuments] = useState<DocMeta[]>([]);
+  // Suppressions annulables en cours : la ligne est masquée tout de suite, la
+  // requête ne part qu'au bout du délai, et seulement si rien n'a été annulé.
+  const [masques, setMasques] = useState<ReadonlySet<string>>(() => new Set());
+  const documents = useMemo(
+    () => (masques.size ? tousDocuments.filter(d => !masques.has(d.id)) : tousDocuments),
+    [tousDocuments, masques]);
+  const enAttente = useRef(new Map<string, number>());
+  const userRef = useRef(user);
+  userRef.current = user;
   const [loading, setLoading] = useState(false);
   /** La liste du serveur a été lue au moins une fois (distingue « vide » de « pas encore là »). */
   const [charge, setCharge] = useState(false);
@@ -187,14 +226,16 @@ export function useDocumentLibrary() {
   /** Relire la liste au serveur. Après un paiement, `paid` a changé côté
    *  base : sans relecture, le bouton continuerait d'afficher « Payer » sur un
    *  document que l'utilisateur vient de régler. */
-  const refresh = useCallback(async () => {
-    if (!user) return;
+  const refresh = useCallback(async (): Promise<IssueSondage> => {
+    if (!user) return { etat: 'ok' };
     try {
       const res = await api.get('/api/documents');
       if (res.ok) setDocuments((res.data as any[]).map(toMeta));
       setErreur(!res.ok);
+      return issueDe(res.status, res.ok, res.retryAfter);
     } catch {
       setErreur(true);
+      return { etat: 'echec' };
     } finally {
       setCharge(true);
     }
@@ -229,11 +270,9 @@ export function useDocumentLibrary() {
   //
   // On n'interroge QUE s'il y a quelque chose à suivre — un intervalle qui
   // tourne en permanence sur une bibliothèque au repos ne fait que du bruit.
-  useEffect(() => {
-    if (!user || !enCours) return;
-    const id = window.setInterval(() => { refresh(); }, 4000);
-    return () => clearInterval(id);
-  }, [user, enCours, refresh]);
+  // Ni onglet caché, ni rythme fixe : `useSondage` espace après un refus et
+  // respecte `Retry-After` (lot 5, M7).
+  const { sature: ralenti } = useSondage(!!user && enCours, 4000, refresh);
 
   /** Ajouter un document (blob + meta). Visiteur = mémoire, Connecté = déjà fait côté backend. */
   const saveDocument = useCallback(async (
@@ -311,6 +350,10 @@ export function useDocumentLibrary() {
       if (res.status === 404) {
         return { blob: null, full: false, inProgress: false, pretes: {}, etats: {}, missing: true };
       }
+      if (estSature(res.status)) {
+        return { blob: null, full: false, inProgress: true, pretes: {}, etats: {},
+                 sature: lireRetryAfter(res.headers.get('Retry-After')) };
+      }
       if (!res.ok) { await signalerStockageRequis(res); return undefined; }
       const render = res.headers.get('X-Render');
       // 202 = rien encore : même si `X-Render` n'est pas lisible (autre origine),
@@ -354,32 +397,121 @@ export function useDocumentLibrary() {
    *   blanc dès que ce détour échouait. La relance d'une traduction, elle, a
    *   besoin du fichier NATIF — elle appelle donc sans ce drapeau. */
   const getOriginalBlob = useCallback(async (
-    id: string, asPdf = false,
+    id: string, asPdf = false, ext?: string,
   ): Promise<Blob | undefined> => {
-    if (user) {
-      const q = asPdf ? '?as=pdf' : '';
+    if (!user) return undefined;
+    const telecharger = async (q: string) => {
       const res = await authFetch(`/api/documents/${id}/original${q}`);
       if (!res.ok) { await signalerStockageRequis(res); return undefined; }
       return res.blob();
+    };
+    // Présentation : l'original se lit page par page ; le PDF entier ne sert
+    // que si le serveur ne la découpe pas (20 diapositives ou moins).
+    if (asPdf && ext === 'pptx') {
+      return new SourcePages(`${id}.pptx`, `/api/documents/${id}/original/pages`, '',
+        () => telecharger('?as=pdf'));
     }
-    return undefined;
+    return telecharger(asPdf ? '?as=pdf' : '');
   }, [user]);
 
-  const deleteDocument = useCallback(async (id: string) => {
-    if (user) {
-      await api.delete(`/api/documents/${id}`);
+  const masquer = useCallback((id: string) => {
+    setMasques(prev => new Set(prev).add(id));
+  }, []);
+  const demasquer = useCallback((id: string) => {
+    setMasques(prev => {
+      if (!prev.has(id)) return prev;
+      const suite = new Set(prev);
+      suite.delete(id);
+      return suite;
+    });
+  }, []);
+
+  /** Suppression côté serveur. Un document déjà parti (404) compte comme supprimé. */
+  const supprimerSurServeur = useCallback(async (id: string): Promise<boolean> => {
+    if (!user) return true;
+    try {
+      const res = await api.delete(`/api/documents/${id}`);
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
+  }, [user]);
+
+  /** Supprime sans délai (relance acceptée, sélection, « Tout effacer »). Les
+   *  documents qui échouent restent dans la liste ; un bilan le dit. */
+  const supprimerLot = useCallback(async (ids: string[]) => {
+    const lancer = async (lot: string[]): Promise<void> => {
+      const partis = new Set<string>();
+      for (const id of lot) if (await supprimerSurServeur(id)) partis.add(id);
+      if (partis.size) setDocuments(prev => prev.filter(d => !partis.has(d.id)));
+      const restants = lot.filter(id => !partis.has(id));
+      if (restants.length > 0) {
+        showToast('error', i18n.t('library.delete_report', {
+          done: partis.size, total: lot.length, count: restants.length,
+        }), undefined, { label: i18n.t('common.retry'), onClick: () => { void lancer(restants); } });
+      }
+    };
+    await lancer(ids);
+  }, [supprimerSurServeur]);
+
+  /** Par défaut, la suppression est annulable pendant `DELAI_ANNULATION_MS` ;
+   *  `immediat` la fait partir tout de suite et lève une erreur si elle échoue. */
+  const deleteDocument = useCallback(async (id: string, options?: { immediat?: boolean }) => {
+    if (options?.immediat) {
+      if (!(await supprimerSurServeur(id))) throw new Error('delete_failed');
       setDocuments(prev => prev.filter(d => d.id !== id));
       return;
     }
-    setDocuments(prev => prev.filter(d => d.id !== id));
-  }, [user]);
+    if (enAttente.current.has(id)) return;
+    masquer(id);
+    const envoyer = async () => {
+      enAttente.current.delete(id);
+      if (await supprimerSurServeur(id)) {
+        setDocuments(prev => prev.filter(d => d.id !== id));
+        demasquer(id);
+      } else {
+        demasquer(id);
+        showToast('error', i18n.t('library.delete_failed'));
+      }
+    };
+    enAttente.current.set(id, window.setTimeout(envoyer, DELAI_ANNULATION_MS));
+    showToast('info', i18n.t('library.deleted'), undefined, {
+      label: i18n.t('library.undo'),
+      onClick: () => {
+        const minuteur = enAttente.current.get(id);
+        if (minuteur === undefined) return;   // déjà parti : trop tard
+        window.clearTimeout(minuteur);
+        enAttente.current.delete(id);
+        demasquer(id);
+      },
+    }, { duration: DELAI_ANNULATION_MS });
+  }, [supprimerSurServeur, masquer, demasquer]);
 
-  const clearAll = useCallback(async () => {
-    if (user) {
-      for (const d of documents) await api.delete(`/api/documents/${d.id}`);
-    }
-    setDocuments([]);
-  }, [user, documents]);
+  // Page quittée ou onglet fermé pendant le délai : on n'attend plus, la
+  // suppression part tout de suite (`keepalive` la laisse finir après la
+  // fermeture). Sans cela, un document que l'utilisateur a supprimé reviendrait.
+  useEffect(() => {
+    const envoyerTout = () => {
+      const ids = Array.from(enAttente.current.keys());
+      for (const minuteur of enAttente.current.values()) window.clearTimeout(minuteur);
+      enAttente.current.clear();
+      if (!userRef.current) return;
+      for (const id of ids) {
+        authFetch(`/api/documents/${id}`, { method: 'DELETE', keepalive: true }).catch(() => { /* rien à faire */ });
+      }
+    };
+    window.addEventListener('pagehide', envoyerTout);
+    return () => {
+      window.removeEventListener('pagehide', envoyerTout);
+      envoyerTout();
+    };
+  }, []);
+
+  const deleteDocuments = useCallback(
+    (ids: string[]) => supprimerLot(ids), [supprimerLot]);
+
+  const clearAll = useCallback(
+    () => supprimerLot(documents.map(d => d.id)), [supprimerLot, documents]);
 
   /** Images traduites d'un document du compte ; `[]` si aucune ou hors ligne. */
   const getDocumentImages = useCallback(async (id: string): Promise<DocImage[]> => {
@@ -403,7 +535,7 @@ export function useDocumentLibrary() {
     if (!user) return vide;
     const res = await api.get(`/api/documents/${id}/pages-illisibles`);
     if (res.status === 404) return vide;
-    if (!res.ok) throw new Error(`pages-illisibles ${res.status}`);
+    if (!res.ok) throw new ErreurLecture(res.status, res.retryAfter);
     return { ...vide, ...(res.data as Partial<PagesIllisibles>) };
   }, [user]);
 
@@ -424,7 +556,7 @@ export function useDocumentLibrary() {
     return { ok: false, message: res.status === 402 || res.status === 409 ? message : null };
   }, [user, refresh]);
 
-  return { documents, loading, charge, erreur, refresh, saveDocument, getBlob, getPreviewBlob,
-           getOriginalBlob, deleteDocument, clearAll, getDocumentImages, setImageOriginal,
+  return { documents, loading, charge, erreur, ralenti, refresh, saveDocument, getBlob, getPreviewBlob,
+           getOriginalBlob, deleteDocument, deleteDocuments, clearAll, getDocumentImages, setImageOriginal,
            getIllegiblePages, setIllegiblePages };
 }
