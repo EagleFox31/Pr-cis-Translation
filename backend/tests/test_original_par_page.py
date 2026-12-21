@@ -658,6 +658,118 @@ def test_extrait(ok, tmp):
        (_medias(leger), _coherence(leger)))
 
 
+def _pages_justes(h: str, n: int, graine: str) -> bool:
+    return all(_texte(office.page_original(h, i) or b"") == f"Diapo {i} {graine}"
+               for i in range(1, n + 1))
+
+
+def test_file_g5(ok, faux: FauxLibreOffice):
+    """Point 5 : la conversion de fond prend la file LibreOffice lot par lot,
+    en priorité « à l'avance », et s'arrête quand plus personne ne regarde."""
+    file = office.file_conversions
+    delai_vrai, sans_lecteur_vrai = faux.delai, office.ORIGINAL_SANS_LECTEUR_S
+    faux.delai = 0.6
+    try:
+        # Une demande urgente passe entre deux lots, pas après le deck entier.
+        deck = _deck(31, graine="U")
+        h = get_file_hash(deck)
+        office.fiche_original(deck, "pptx")
+        _attendre(lambda: office.page_original(h, 1) is not None)
+        debut = time.time()
+        office.convert_to_pdf_bytes(_deck(3, graine="V"), "pptx")
+        attente = time.time() - debut
+        pretes = len(office.versions_pages(office.dossier_pages(h)))
+        ok("G5  urgente servie entre deux lots (deck pas encore fini)",
+           pretes < 31 and h in office._conversions and attente < 2.0,
+           f"{pretes} pages, {attente:.1f} s")
+        ok("G5  deck complet ensuite, page n = diapositive n",
+           _fin_conversion(h) and _pages_justes(h, 31, "U"))
+
+        # Plus personne ne regarde : arrêtée avant son lot suivant, sans
+        # erreur ; reprise à la réouverture sans refaire les lots rangés.
+        office.ORIGINAL_SANS_LECTEUR_S = 1
+        deck = _deck(41, graine="R")
+        h = get_file_hash(deck)
+        avant = faux.appels
+        office.fiche_original(deck, "pptx")
+        _fin_conversion(h)
+        faites = len(office.versions_pages(office.dossier_pages(h)))
+        lots_faits = faux.appels - avant
+        f = office.fiche_original(deck, "pptx")
+        ok("REGARD  arrêtée sans lecteur, pas comptée en échec",
+           0 < faites < 41 and f["echec"] is False and h not in office._echecs
+           and not os.path.exists(os.path.join(office.PREVIEW_CACHE_DIR, f"{h}.pdf")),
+           f"{faites} pages, {lots_faits} lots")
+        fin = time.time() + 30
+        while time.time() < fin and len(f["pretes"]) < 41:
+            time.sleep(0.3)
+            f = office.fiche_original(deck, "pptx")
+        _fin_conversion(h)
+        ok("REGARD  reprise : les lots rangés ne sont pas refaits",
+           faux.appels - avant == 5 and f["pretes"] == list(range(1, 42)),
+           f"{faux.appels - avant} conversions pour 5 lots")
+        complet = open(os.path.join(office.PREVIEW_CACHE_DIR, f"{h}.pdf"), "rb").read()
+        ok("REGARD  PDF entier et pages justes après reprise",
+           office._nb_pages(complet) == 41 and _pages_justes(h, 41, "R")
+           and all(_pixels(office.page_original(h, n)) == _pixels(complet, n - 1)
+                   for n in (1, 2, 11, 12, 41)))
+        office.ORIGINAL_SANS_LECTEUR_S = sans_lecteur_vrai
+
+        # Demande urgente du même fichier pendant la conversion de fond :
+        # aucun blocage, toutes deux finissent.
+        deck = _deck(32, graine="D")
+        h = get_file_hash(deck)
+        office.fiche_original(deck, "pptx")
+        _attendre(lambda: office.page_original(h, 1) is not None)
+        resultat = []
+        t = threading.Thread(target=lambda: resultat.append(
+            office.convert_to_pdf_bytes(deck, "pptx")), daemon=True)
+        t.start()
+        t.join(30)
+        ok("VERROU  urgente du même fichier : pas de blocage",
+           not t.is_alive() and resultat and office._nb_pages(resultat[0]) == 32)
+        ok("VERROU  conversion de fond finie, pages justes",
+           _fin_conversion(h) and _pages_justes(h, 32, "D") and h not in office._echecs)
+
+        # File pleine : refusée sans erreur, pas relancée à chaque sondage.
+        maximum_vrai = file.maximum
+        file.maximum = 1
+        libere, occupe = threading.Event(), threading.Event()
+
+        def tenir():
+            with file.tour():
+                occupe.set()
+                libere.wait(30)
+        tenants = [threading.Thread(target=tenir, daemon=True) for _ in range(2)]
+        try:
+            tenants[0].start()
+            occupe.wait(5)
+            tenants[1].start()
+            _attendre(lambda: file.en_attente == 1, 5)
+            deck = _deck(21, graine="P")
+            h = get_file_hash(deck)
+            avant = faux.appels
+            office.fiche_original(deck, "pptx")
+            _fin_conversion(h)
+            f = office.fiche_original(deck, "pptx")
+            ok("PLEINE  refusée sans conversion ni échec, en pause",
+               faux.appels == avant and f["echec"] is False and h not in office._conversions
+               and h in office._reprises, f"{faux.appels - avant} {f['echec']}")
+        finally:
+            libere.set()
+            for x in tenants:
+                x.join(10)
+            file.maximum = maximum_vrai
+        office._reprises[h] = 0.0
+        office.fiche_original(deck, "pptx")
+        _fin_conversion(h)
+        ok("PLEINE  relancée après la pause, puis complète",
+           _pages_justes(h, 21, "P"))
+    finally:
+        faux.delai = delai_vrai
+        office.ORIGINAL_SANS_LECTEUR_S = sans_lecteur_vrai
+
+
 def run() -> int:
     checks: list[tuple[str, bool, str]] = []
 
@@ -690,6 +802,7 @@ def run() -> int:
     try:
         test_extrait(ok, tmp)
         deck = test_service(ok, faux)
+        test_file_g5(ok, faux)
         stockage.limiter_apercus = limiter_vrai
         test_purge(ok, tmp)
         asyncio.run(test_routes(ok, deck, tmp))

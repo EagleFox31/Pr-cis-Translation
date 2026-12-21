@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from io import BytesIO
 from typing import Callable
 
-from app.config import PREVIEW_CACHE_DIR, note
+from app.config import ORIGINAL_SANS_LECTEUR_S, PREVIEW_CACHE_DIR, note
 from app.core.files import get_file_hash
 from app.services.file_libreoffice import ConversionAbandonnee, file_conversions
 from engines.office import SOFFICE_PATH, preview_lock, prewarm
@@ -123,13 +123,21 @@ def convert_to_pdf_bytes(file_bytes: bytes, ext: str,
         # quelle que soit la route qui a lancé la conversion (`fiche_original`).
         data = _convertir(file_bytes, ext,
                           on_pages=lambda pages: _ranger_pages(file_hash, pages))
-        tmp = f"{cache_path}.{threading.get_ident()}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, cache_path)   # jamais un PDF à moitié écrit lu ailleurs
+        _ecrire_cache(cache_path, data)
+    _borner_cache()
+    return data
+
+
+def _ecrire_cache(cache_path: str, data: bytes) -> None:
+    tmp = f"{cache_path}.{threading.get_ident()}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, cache_path)   # jamais un PDF à moitié écrit lu ailleurs
+
+
+def _borner_cache() -> None:
     from app.services.stockage import limiter_apercus
     limiter_apercus()
-    return data
 
 
 # Le deck ENTIER d'un seul tenant a coûté 1 494 Mo à LibreOffice sur 75
@@ -197,7 +205,8 @@ def _nb_diapos(file_bytes: bytes) -> int:
         return 0
 
 
-def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
+def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None,
+                     deja=None) -> bytes:
     """Un PPTX converti par paquets (`_paquets`), puis
     réassemblé : le PDF du deck entier, sans son pic de mémoire.
 
@@ -206,7 +215,10 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
     l'aperçu progressif.
 
     `on_pages` reçoit, après chaque paquet, ses pages une à une (mêmes octets
-    de page que le PDF final) ; une erreur de sa part n'arrête rien."""
+    de page que le PDF final) ; une erreur de sa part n'arrête rien.
+
+    `deja(debut, fin)` : les pages d'un paquet déjà rangées (une conversion
+    reprise), ou None ; un paquet complet n'est pas reconverti."""
     import tempfile
     import fitz
     import engines
@@ -223,6 +235,12 @@ def _pptx_par_diapos(file_bytes: bytes, convert_to_pdf, on_pages=None) -> bytes:
             blanches: list[int] = []   # positions finales (0-based), croissantes
             with fitz.open() as sortie:
                 for debut, fin in _paquets(total):
+                    faites = deja(debut, fin) if deja is not None else None
+                    if faites is not None:
+                        for page in faites:
+                            with fitz.open(stream=page, filetype="pdf") as une:
+                                sortie.insert_pdf(une)
+                        continue
                     nums = set(range(debut, fin + 1))
                     eng.build_partial_pptx(lot_path, max(nums), only_slides=nums)
                     with open(lot_path, "rb") as f:
@@ -628,6 +646,13 @@ _conversions_mutex = threading.Lock()
 # Après un échec, on ne relance pas à chaque lecture de la fiche : le lecteur
 # retombe sur la conversion d'un bloc, qui dira l'erreur.
 _PAUSE_APRES_ECHEC = 60.0
+# File LibreOffice pleine : la conversion de fond est refusée sans que ce soit
+# une erreur. Elle se relance au sondage suivant, mais pas avant cette pause :
+# chaque essai redécompresse le deck.
+_PAUSE_FILE_PLEINE = 10.0
+_reprises: dict[str, float] = {}                 # empreinte -> pas de relance avant
+# Dernière fiche demandée par un lecteur : empreinte -> heure (monotone).
+_regards: dict[str, float] = {}
 
 
 def dossier_pages(file_hash: str) -> str:
@@ -675,9 +700,73 @@ def _decouper(pdf: bytes, file_hash: str, deja: set[int]) -> None:
     _ranger_pages(file_hash, pages)
 
 
+def _pages_rangees(file_hash: str):
+    """`deja` de `_pptx_par_diapos` : les pages d'un paquet déjà dans le
+    dossier, ou None s'il en manque une."""
+    dossier = dossier_pages(file_hash)
+
+    def deja(debut: int, fin: int) -> list[bytes] | None:
+        pages = []
+        for n in range(debut, fin + 1):
+            try:
+                with open(os.path.join(dossier, f"{n}.pdf"), "rb") as f:
+                    pages.append(f.read())
+            except OSError:
+                return None
+        return pages
+    return deja
+
+
+def _sans_lecteur(file_hash: str) -> bool:
+    if ORIGINAL_SANS_LECTEUR_S is None:
+        return False
+    return time.monotonic() - _regards.get(file_hash, 0.0) > ORIGINAL_SANS_LECTEUR_S
+
+
+def _convertir_par_lots(file_bytes: bytes, file_hash: str, cache_path: str) -> bytes:
+    """Le deck entier, un tour de file LibreOffice PAR LOT, en priorité « à
+    l'avance » : une conversion urgente passe entre deux lots au lieu
+    d'attendre la fin du deck. Les paquets déjà rangés ne sont pas refaits.
+
+    Pas de `_verrou_fichier` : une demande urgente du même fichier le tient
+    pendant son tour, et attendrait ce fil, qui attendrait la file. Elle
+    convertit donc en parallèle ; ce fil s'arrête avant son lot suivant dès
+    que son PDF est en cache (`ConversionAbandonnee`), ou que plus personne ne
+    regarde."""
+    from engines.office import convert_to_pdf
+
+    def abandon() -> bool:
+        return os.path.exists(cache_path) or _sans_lecteur(file_hash)
+
+    def convertir_lot(data: bytes, ext: str) -> bytes:
+        with file_conversions.tour(a_l_avance=True, abandon=abandon):
+            return convert_to_pdf(data, ext)
+    return _pptx_par_diapos(file_bytes, convertir_lot,
+                            on_pages=lambda pages: _ranger_pages(file_hash, pages),
+                            deja=_pages_rangees(file_hash))
+
+
 def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
+    cache_path = os.path.join(PREVIEW_CACHE_DIR, f"{file_hash}.pdf")
+    journal = logging.getLogger(__name__)
     try:
-        pdf = convert_to_pdf_bytes(file_bytes, "pptx")
+        pdf = _lire_cache(cache_path)
+        if pdf is None:
+            os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
+            try:
+                pdf = _convertir_par_lots(file_bytes, file_hash, cache_path)
+            except ConversionAbandonnee:
+                pdf = _lire_cache(cache_path)   # fini par une demande urgente ?
+                if pdf is None:
+                    if not _sans_lecteur(file_hash):   # donc file pleine
+                        _reprises[file_hash] = time.monotonic() + _PAUSE_FILE_PLEINE
+                    journal.info("Original page par page %s : arrêté avant son lot "
+                                 "suivant (personne ne regarde, ou file pleine)", file_hash[:8])
+                    return
+            else:
+                if not os.path.exists(cache_path):
+                    _ecrire_cache(cache_path, pdf)
+                    _borner_cache()
         deja = {int(n) for n in versions_pages(dossier_pages(file_hash))}
         n_pages = _nb_pages(pdf)
         if len(deja) < n_pages:
@@ -691,23 +780,33 @@ def _convertir_en_pages(file_bytes: bytes, file_hash: str) -> None:
         _echecs.pop(file_hash, None)
     except Exception as exc:
         _echecs[file_hash] = time.monotonic()
-        logging.getLogger(__name__).warning("Original page par page : %s", exc)
+        journal.warning("Original page par page : %s", exc)
     finally:
         with _conversions_mutex:
             if _conversions.get(file_hash) is threading.current_thread():
                 _conversions.pop(file_hash, None)
 
 
+def _peut_lancer(file_hash: str) -> bool:
+    """Verrou `_conversions_mutex` tenu : aucune conversion en cours, ni en
+    pause après un échec ou une file pleine."""
+    en_cours = _conversions.get(file_hash)
+    if en_cours is not None and en_cours.is_alive():
+        return False
+    maintenant = time.monotonic()
+    if maintenant < _reprises.get(file_hash, 0.0):
+        return False
+    echec = _echecs.get(file_hash)
+    return echec is None or maintenant - echec >= _PAUSE_APRES_ECHEC
+
+
 def _lancer(file_bytes: bytes, file_hash: str) -> None:
     """Une seule conversion par document, même si plusieurs lecteurs
     demandent sa fiche en même temps."""
     with _conversions_mutex:
-        en_cours = _conversions.get(file_hash)
-        if en_cours is not None and en_cours.is_alive():
+        if not _peut_lancer(file_hash):
             return
-        echec = _echecs.get(file_hash)
-        if echec is not None and time.monotonic() - echec < _PAUSE_APRES_ECHEC:
-            return
+        _reprises.pop(file_hash, None)
         t = threading.Thread(target=_convertir_en_pages, args=(file_bytes, file_hash),
                              name=f"original-{file_hash[:8]}", daemon=True)
         _conversions[file_hash] = t
@@ -735,13 +834,19 @@ _formats: dict[str, tuple[int, float | None, float | None]] = {}
 
 def _a_lancer(file_hash: str) -> bool:
     """Vrai si `_lancer` démarrerait une conversion : évite de relire le
-    fichier quand elle tourne déjà ou qu'elle est en pause après un échec."""
+    fichier quand elle tourne déjà ou qu'elle est en pause."""
     with _conversions_mutex:
-        en_cours = _conversions.get(file_hash)
-        if en_cours is not None and en_cours.is_alive():
-            return False
-        echec = _echecs.get(file_hash)
-        return echec is None or time.monotonic() - echec >= _PAUSE_APRES_ECHEC
+        return _peut_lancer(file_hash)
+
+
+def _noter_regard(file_hash: str) -> None:
+    """Un lecteur regarde ce document (voir `_sans_lecteur`)."""
+    maintenant = time.monotonic()
+    if len(_regards) > 256 and ORIGINAL_SANS_LECTEUR_S is not None:
+        for h, t in list(_regards.items()):
+            if maintenant - t > ORIGINAL_SANS_LECTEUR_S:
+                _regards.pop(h, None)
+    _regards[file_hash] = maintenant
 
 
 def fiche_par_empreinte(file_hash: str, lire) -> dict | None:
@@ -767,6 +872,7 @@ def fiche_par_empreinte(file_hash: str, lire) -> dict | None:
     versions = versions_pages(dossier_pages(file_hash))
     pretes = sorted(int(n) for n in versions if 1 <= int(n) <= total)
     if len(pretes) < total:
+        _noter_regard(file_hash)
         if _a_lancer(file_hash):
             _lancer(contenu if contenu is not None else lire(), file_hash)
     else:

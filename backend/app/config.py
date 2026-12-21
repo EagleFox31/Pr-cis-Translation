@@ -225,6 +225,12 @@ COMPARTIMENT_RASTER_MAX: int | None = (int(_raster_max) or None) if _raster_max.
 # demande. none/0 = aucune limite.
 _lo_max = (os.getenv("LIBREOFFICE_FILE_MAX") or "20").strip().lower()
 LIBREOFFICE_FILE_MAX: int | None = (int(_lo_max) or None) if _lo_max.isdigit() else None
+# Original d'un gros PPTX converti page par page : la conversion s'arrête
+# avant son lot suivant si aucun lecteur n'a demandé l'état des pages depuis
+# ce délai (le lecteur le demande toutes les 2 s). Les pages faites restent ;
+# elle reprend à la prochaine ouverture. none/0 = jamais arrêtée.
+_sans_lecteur = (os.getenv("ORIGINAL_SANS_LECTEUR_S") or "30").strip().lower()
+ORIGINAL_SANS_LECTEUR_S: int | None = (int(_sans_lecteur) or None) if _sans_lecteur.isdigit() else None
 # Rendus de FOND (aucun écran n'attend) en attente d'une place : au-delà, le plus
 # ancien est écarté (il se refera à la demande). none/0 = aucune limite.
 _fond_max = (os.getenv("RENDUS_FOND_ATTENTE_MAX") or "8").strip().lower()
