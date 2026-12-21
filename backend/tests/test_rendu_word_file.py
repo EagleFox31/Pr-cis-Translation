@@ -7,7 +7,9 @@
   (b) un rendu synchrone (rendu de fond) qui tient `build_lock` retient le
       rendu asynchrone du même document ;
   (c) échec de la conversion : l'erreur remonte et la place est rendue ;
-  (d) document PDF : aucune conversion, aucune place prise.
+  (d) document PDF : aucune conversion, aucune place prise ;
+  (e) client parti (annulation) en attente du verrou, du tour ou pendant la
+      conversion : verrous, compteur et tour LibreOffice tous rendus.
 
 Exécution :  cd backend && venv/Scripts/python.exe tests/test_rendu_word_file.py
 Ne touche ni au réseau, ni à la base, ni à LibreOffice.
@@ -159,6 +161,59 @@ class RenduWordFile(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.conversions, [])
         liberer.set()
 
+
+    def _tout_est_rendu(self, *chemins):
+        self.assertEqual(render_cache._verrous_async, {}, "compteur non rendu")
+        for c in chemins:
+            self.assertFalse(render_cache.build_lock(c).locked(), "verrou pris")
+        self.assertEqual(office.file_conversions.en_attente, 0)
+        self.assertEqual(office.file_conversions._en_cours, 0, "tour non rendu")
+
+    async def _annuler(self, tache):
+        tache.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(tache, 5)
+
+    async def test_e_annulation_rend_tout(self):
+        doc = SimpleNamespace(id="d")
+        a = self._trad("a")
+        # 1. En attente du verrou du document (tenu par un rendu synchrone).
+        verrou = render_cache.build_lock(a)
+        verrou.acquire()
+        tache = asyncio.create_task(docs._rendu_pdf_complet(doc, "docx", a))
+        await asyncio.sleep(0.2)
+        await self._annuler(tache)
+        verrou.release()
+        self._tout_est_rendu(a)
+        # 2. En attente du tour LibreOffice (file pleine).
+        liberer, occupant = self._occuper_la_file()
+        tache = asyncio.create_task(docs._rendu_pdf_complet(doc, "docx", a))
+        await self._attendre(lambda: office.file_conversions.en_attente == 1)
+        await self._annuler(tache)
+        liberer.set()
+        occupant.join(5)
+        self._tout_est_rendu(a)
+        # 3. Pendant la conversion : l'annulation attend la fin du thread.
+        en_cours, fin = threading.Event(), threading.Event()
+        convertir = docs.convert_to_pdf_bytes
+
+        def lente(data, ext, **k):
+            en_cours.set()
+            fin.wait(5)
+            return convertir(data, ext, **k)
+        with mock.patch.object(docs, "convert_to_pdf_bytes", lente):
+            tache = asyncio.create_task(docs._rendu_pdf_complet(doc, "docx", a))
+            await self._attendre(en_cours.is_set)
+            tache.cancel()
+            fin.set()
+            try:
+                await asyncio.wait_for(tache, 5)
+            except asyncio.CancelledError:
+                pass
+        self._tout_est_rendu(a)
+        # Et une nouvelle demande passe normalement.
+        await asyncio.wait_for(docs._rendu_pdf_complet(doc, "docx", a), 5)
+        self._tout_est_rendu(a)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

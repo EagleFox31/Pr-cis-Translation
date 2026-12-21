@@ -591,7 +591,10 @@ async def tour_conversion(file_bytes: bytes, ext: str, use_cache: bool = True,
             pdf = await run_in_threadpool(convert_to_pdf_bytes, data, ext,
                                           tour_pris=tour_pris)
     """
-    if _en_cache(file_bytes, ext, use_cache):
+    # L'empreinte d'un gros fichier se calcule dans un thread : dans la boucle,
+    # elle figerait toute l'application le temps du calcul.
+    if ext == "pdf" or await asyncio.to_thread(_en_cache, file_bytes, ext,
+                                               use_cache):
         yield False
         return
     async with file_conversions.tour_async(a_l_avance=priorite == A_L_AVANCE):
