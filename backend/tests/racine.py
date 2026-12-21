@@ -29,6 +29,9 @@ os.environ.setdefault("PRECIS_FONT_CATALOGUE", "0")
 # Ni le cache des images de l'extension : une image déjà vue d'une suite à
 # l'autre changerait le résultat (test_cache_images l'active dans un dossier temporaire).
 os.environ.setdefault("PRECIS_CACHE_IMAGES", "0")
+# Ni le cache des pages filigranées : chaque suite doit refaire le filigrane
+# qu'elle contrôle (test_cache_filigrane l'active dans un dossier temporaire).
+os.environ.setdefault("PRECIS_CACHE_FILIGRANE", "0")
 if "PRECIS_FONTS_CACHE" not in os.environ:
     import atexit
     import shutil
@@ -49,3 +52,12 @@ def compte_ancien():
     """Date de création assez ancienne pour ne pas déclencher le garde « compte neuf »."""
     from datetime import datetime, timedelta, timezone
     return datetime.now(timezone.utc) - timedelta(days=3)
+
+
+async def lu(rep):
+    """Rend la réponse avec son corps lu, qu'elle soit entière ou en flux
+    (lot 4, M2 : un fichier posé sur le disque part en flux, sans `.body`)."""
+    if not hasattr(rep, "body") and hasattr(rep, "body_iterator"):
+        rep.body = b"".join([c if isinstance(c, bytes) else c.encode()
+                             async for c in rep.body_iterator])
+    return rep

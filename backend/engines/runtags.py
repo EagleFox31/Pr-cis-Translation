@@ -375,9 +375,148 @@ CONSIGNE_COHERENCE = (
     "concerne ces termes — garde le reste MOT POUR MOT.\n"
     "Si l'un d'eux s'écrit de la même façon dans la langue cible, ou s'il "
     "s'agit d'un nom propre, d'une marque ou d'un sigle, LAISSE-LE TEL QUEL : "
-    "c'est légitime, et le changer serait une faute.\n"
+    "c'est légitime, et le changer serait une faute. De même s'il est employé "
+    "ICI dans un AUTRE sens que là où tu l'as traduit (« note » de service "
+    "contre « note » d'examen) : garde ta traduction.\n"
     "Ta traduction précédente : {precedente}"
 )
+
+
+# ---------------------------------------------------------------------------
+# GLOSSAIRE DU DOCUMENT
+#
+# Tiré du texte ENTIER avant la première page (cf. TranslatorAI.fiche_document),
+# comme le glossaire validé d'un traducteur professionnel (ISO 17100) : une
+# entrée par NOTION, pas par mot (ISO 704). Un mot à deux sens dans le document
+# donne deux entrées, chacune avec son sens ; le modèle n'applique une entrée
+# que si le fragment emploie le terme dans CE sens.
+#
+# Il voyage DANS la chaîne de fiche, déjà transmise à tous les lots et mise en
+# cache (.fiche) : aucun appelant n'a à changer. `separer_fiche` le sépare de
+# la description.
+# ---------------------------------------------------------------------------
+
+_GLOSSAIRE_SEP = "\n\n<<GLOSSAIRE>>"
+_GLOSSAIRE_LOT = 40          # entrées jointes au plus à un lot
+
+
+def joindre_fiche(description: str, entrees: list[dict]) -> str:
+    """Fiche transportable : description, puis glossaire en JSON."""
+    import json
+    if not entrees:
+        return description
+    return description + _GLOSSAIRE_SEP + json.dumps(entrees, ensure_ascii=False)
+
+
+def separer_fiche(fiche: str) -> tuple[str, list[dict]]:
+    """(description, entrées du glossaire). Une fiche d'avant le glossaire,
+    ou un glossaire illisible, donne une liste vide."""
+    import json
+    desc, sep, reste = (fiche or "").partition(_GLOSSAIRE_SEP)
+    entrees = []
+    if sep:
+        try:
+            entrees = [e for e in json.loads(reste)
+                       if isinstance(e, dict) and str(e.get("source", "")).strip()
+                       and str(e.get("cible", "")).strip()]
+        except Exception:
+            entrees = []
+    return desc.strip(), entrees
+
+
+def _motif_terme(terme: str):
+    """Le terme, normalisé, au DÉBUT d'un mot : « gerbeur » trouve
+    « gerbeurs », jamais « hébergeur ». Un terme de 3 lettres au plus (sigle)
+    doit former un mot entier : « IA » ne trouve pas « Iasi »."""
+    t = _nu(terme)
+    if not t:
+        return None
+    fin = r"(?!\w)" if len(t) <= 3 else ""
+    return re.compile(r"(?<!\w)" + re.escape(t) + fin)
+
+
+def _present(terme: str, texte_nu: str) -> bool:
+    m = _motif_terme(terme)
+    return bool(m and m.search(texte_nu))
+
+
+def glossaire_pour(entrees: list[dict], texte: str) -> list[dict]:
+    """Les entrées dont le terme source figure dans `texte` (celui d'un lot)."""
+    t = _nu(sans_balises(texte or ""))
+    if not t:
+        return []
+    return [e for e in entrees if _present(e["source"], t)][:_GLOSSAIRE_LOT]
+
+
+def bloc_glossaire(entrees: list[dict]) -> str:
+    """Consigne jointe au lot : chaque entrée avec son sens."""
+    lignes = []
+    for e in entrees:
+        sens = str(e.get("sens", "")).strip()
+        lignes.append(f"« {e['source']} »" + (f" ({sens})" if sens else "")
+                      + f" → {e['cible']}")
+    return ("GLOSSAIRE DU DOCUMENT — fixé sur le document entier. Applique la "
+            "traduction indiquée SEULEMENT si le terme a ICI le sens indiqué "
+            "(accorde-la au besoin : pluriel, genre) ; s'il a un autre sens, "
+            "traduis selon le contexte. Il ne s'ajoute JAMAIS au texte.\n"
+            + "\n".join(lignes))
+
+
+def glossaire_univoque(entrees: list[dict]) -> list[dict]:
+    """Entrées contrôlables en fin de traduction : terme à UN seul sens dans le
+    document, et traduit (cible ≠ source). Un terme à deux sens ne peut pas
+    être contrôlé sans lire le sens : on ne le force jamais."""
+    compte: dict[str, int] = {}
+    for e in entrees:
+        compte[_nu(e["source"])] = compte.get(_nu(e["source"]), 0) + 1
+    return [e for e in entrees
+            if compte[_nu(e["source"])] == 1 and _nu(e["cible"]) != _nu(e["source"])]
+
+
+def _cible_presente(cible: str, texte_nu: str) -> bool:
+    """La cible figure-t-elle, accords compris ? Chaque mot significatif doit
+    se retrouver en DÉBUT de mot, à sa fin près (« chariot élévateur » dans
+    « chariots élévateurs »)."""
+    mots = [m for m in re.findall(r"\w+", _nu(cible)) if len(m) >= 3]
+    if not mots:
+        return _present(cible, texte_nu)
+    for m in mots:
+        racine = m if len(m) <= 4 else m[:max(4, len(m) - 2)]
+        if not re.search(r"(?<!\w)" + re.escape(racine), texte_nu):
+            return False
+    return True
+
+
+def ecarts_glossaire(source: str, cible: str,
+                     univoques: list[dict]) -> list[dict]:
+    """Entrées que CE fragment emploie dans la source sans employer leur
+    traduction. Ce n'est qu'un SOUPÇON (pronom, tournure, autre sens) : la
+    reprise laisse le modèle garder sa traduction (CONSIGNE_GLOSSAIRE)."""
+    src = _nu(sans_balises(source or ""))
+    tgt = _nu(sans_balises(cible or ""))
+    if not src or not tgt:
+        return []
+    return [e for e in univoques
+            if _present(e["source"], src) and not _cible_presente(e["cible"], tgt)]
+
+
+CONSIGNE_GLOSSAIRE = (
+    "GLOSSAIRE DU DOCUMENT. Le document a fixé ces traductions : {termes}. Ta "
+    "traduction ci-dessous ne les emploie pas. Si le terme a ICI le sens "
+    "indiqué, reprends ta traduction pour employer la traduction fixée "
+    "(accordée au besoin) en ne changeant QUE cela — garde le reste MOT POUR "
+    "MOT. S'il a ici un AUTRE sens, ou si ta tournure l'exprime déjà sans le "
+    "répéter (pronom, reprise), RENVOIE ta traduction TELLE QUELLE.\n"
+    "Ta traduction précédente : {precedente}"
+)
+
+
+def termes_glossaire(entrees: list[dict]) -> str:
+    """Liste lisible pour CONSIGNE_GLOSSAIRE."""
+    return ", ".join(
+        f"« {e['source']} »"
+        + (f" ({str(e.get('sens', '')).strip()})" if e.get("sens") else "")
+        + f" → « {e['cible']} »" for e in entrees)
 
 
 

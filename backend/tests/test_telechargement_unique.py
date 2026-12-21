@@ -62,13 +62,14 @@ class Rendeur:
         return f"%PDF-1.4 rendu {os.path.basename(trad)} #{n}".encode()
 
 
-def telecharger_ensemble(app, doc_ids: list[str]):
-    """Une requête par identifiant, toutes lancées au même instant."""
+def telecharger_ensemble(client, doc_ids: list[str]):
+    """Une requête par identifiant, toutes lancées au même instant. Un seul
+    client, donc une seule boucle d'événements, comme sous uvicorn : le partage
+    de rendu (`une_fois`) repose sur des objets asyncio liés à cette boucle."""
     reponses: list = [None] * len(doc_ids)
     depart = threading.Barrier(len(doc_ids))
 
     def appel(i: int, doc_id: str):
-        client = TestClient(app)    # un client par fil : aucun état partagé
         depart.wait()
         reponses[i] = client.get(f"/api/documents/{doc_id}/download", headers=CLE)
 
@@ -103,11 +104,12 @@ def main():
         # Le cache de rendu est neutralisé : il masquerait le partage (le
         # second appel le lirait) et fausserait « l'appel suivant refait un rendu ».
         with patch.object(appmod, "render_translation_bytes", rendeur), \
-                patch.object(render_cache, "cache_valid", lambda _t: None), \
-                patch.object(render_cache, "store_render", lambda *a, **k: None):
+                patch.object(render_cache, "cache_valid", lambda *_a, **_k: None), \
+                patch.object(render_cache, "store_render", lambda *a, **k: None), \
+                TestClient(app) as client:
 
             # 1. Trois demandes simultanées, même document : un seul rendu.
-            rep = telecharger_ensemble(app, ["a", "a", "a"])
+            rep = telecharger_ensemble(client, ["a", "a", "a"])
             assert [r.status_code for r in rep] == [200, 200, 200], [r.text for r in rep]
             assert len(rendeur.appels) == 1, f"{len(rendeur.appels)} rendus au lieu d'un"
             assert len({r.content for r in rep}) == 1, "contenus différents"
@@ -118,7 +120,7 @@ def main():
             # 2. Deux documents différents : deux rendus, et chacun a le sien.
             rendeur.appels.clear()
             debut = time.monotonic()
-            rep = telecharger_ensemble(app, ["a", "b"])
+            rep = telecharger_ensemble(client, ["a", "b"])
             duree = time.monotonic() - debut
             assert [r.status_code for r in rep] == [200, 200]
             assert sorted(os.path.basename(t) for t in rendeur.appels) == ["a.json", "b.json"]
@@ -129,19 +131,19 @@ def main():
             # 3. Rendu en échec : tous les appelants simultanés reçoivent l'erreur…
             rendeur.appels.clear()
             rendeur.echec = True
-            rep = telecharger_ensemble(app, ["a", "a", "a"])
+            rep = telecharger_ensemble(client, ["a", "a", "a"])
             assert [r.status_code for r in rep] == [500, 500, 500], [r.status_code for r in rep]
             assert len(rendeur.appels) == 1, f"{len(rendeur.appels)} rendus pour un échec partagé"
             # … et l'échec n'est pas retenu : l'appel suivant refait un rendu.
             rendeur.echec = False
-            rep = telecharger_ensemble(app, ["a"])
+            rep = telecharger_ensemble(client, ["a"])
             assert rep[0].status_code == 200, rep[0].text
             assert len(rendeur.appels) == 2, "l'appel suivant n'a pas refait de rendu"
             print("OK   rendu en échec -> erreur pour tous, appel suivant refait un rendu")
 
             # 4. Appel isolé inchangé : un rendu, réponse normale.
             rendeur.appels.clear()
-            rep = telecharger_ensemble(app, ["b"])
+            rep = telecharger_ensemble(client, ["b"])
             assert rep[0].status_code == 200 and len(rendeur.appels) == 1
             print("OK   appel isolé inchangé")
         print("OK test_telechargement_unique")

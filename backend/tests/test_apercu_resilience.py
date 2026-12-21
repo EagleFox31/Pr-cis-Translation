@@ -21,6 +21,7 @@ c'est sa MÉCANIQUE d'échec qu'on vérifie, pas la conversion.
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -188,6 +189,33 @@ def main() -> int:
     ok("SOCLE  greffer sans socle lève au lieu de produire du vide", leve)
     ok("SOCLE  l'objet se déclare non prêt", not vide.pret)
 
+    # ── 5. Écritures atomiques concurrentes sur le même chemin ───────────
+    # Dix envois identiques visent le même dossier de job : avec un temporaire
+    # commun, le renommage du premier faisait disparaître celui des autres
+    # (FileNotFoundError, réponse 500 sous charge).
+    import tempfile
+    from app.services.progressive_preview import ecrire_atomiquement
+    with tempfile.TemporaryDirectory() as dossier:
+        chemin = os.path.join(dossier, "original.pdf")
+        donnees = b"%PDF-1.7\n" + b"x" * (2 * 2**20)
+        erreurs = []
+
+        def ecrire():
+            try:
+                ecrire_atomiquement(chemin, donnees)
+            except BaseException as e:  # noqa: BLE001
+                erreurs.append(repr(e))
+
+        fils = [threading.Thread(target=ecrire) for _ in range(10)]
+        for f in fils:
+            f.start()
+        for f in fils:
+            f.join()
+        ok("ATOMIQUE  dix écritures simultanées sans erreur", erreurs == [], str(erreurs[:1]))
+        with open(chemin, "rb") as f:
+            ok("ATOMIQUE  le fichier final est complet", f.read() == donnees)
+        ok("ATOMIQUE  aucun temporaire ne reste", os.listdir(dossier) == ["original.pdf"],
+           str(os.listdir(dossier)))
     print()
     n_ok = sum(1 for _, c, _ in checks if c)
     for nom, cond, detail in checks:

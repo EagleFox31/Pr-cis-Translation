@@ -92,6 +92,11 @@ class _Client:
         if "Ne traduis RIEN" in user:
             self.appels.append({"type": "fiche", "user": user})
             contenu = json.dumps({"fiche": FICHE})
+        elif "relève ses TERMES" in user:
+            # Glossaire du document (tests/test_glossaire.py) : rien à
+            # relever ici, la fiche reste la seule description.
+            self.appels.append({"type": "glossaire", "user": user})
+            contenu = json.dumps({"termes": []})
         else:
             items = json.loads(user[user.rindex("\n\n[") + 2:])
             self.appels.append({"type": "lot", "system": systeme,
