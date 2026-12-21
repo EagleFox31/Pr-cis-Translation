@@ -200,7 +200,7 @@ async def apercu_traduction(
     if not _present(doc.translated_path) or not _present(doc.original_path):
         raise HTTPException(status_code=404, detail=_INTROUVABLE)
     ext = os.path.splitext(doc.original_name)[1].lstrip(".").lower()
-    data = await run_in_threadpool(_rendu_pdf_complet, doc, ext, doc.translated_path)
+    data = await _rendu_pdf_complet(doc, ext, doc.translated_path)
     logger.info("admin %s a affiché %s du document %s (propriétaire %s)",
                 admin.email, "la traduction (PDF)", doc.id, owner_email)
     return _pdf(data)

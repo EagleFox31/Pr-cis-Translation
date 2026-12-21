@@ -145,7 +145,7 @@ async def main() -> None:
     # remplace, et on vérifie ce que ce module en fait.
     appels: list[tuple] = []
 
-    def faux_rendu(doc, ext, trad):
+    async def faux_rendu(doc, ext, trad):
         appels.append((doc.id, ext, trad))
         return b"%PDF-1.4 rendu complet"
 

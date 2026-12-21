@@ -527,9 +527,6 @@ async def download_document(
     # pas) et, pour le PDF, on CONSERVE le résultat — la lenteur ne se paie
     # qu'une fois.
     def _build() -> bytes:
-        if retirer and livrables is None and ext == "docx":
-            # Le rendu de l'aperçu (en cache) : le fichier livré lui est identique.
-            return _rendu_pdf_complet(doc, ext, trad)
         if livrables is not None:       # partiel : jamais le cache, voir `_traduction`
             data = _render_or_404(doc, ext, only_pages=livrables, trad=trad)
             # Le TÉLÉCHARGEMENT d'un arrêt ne livre que les pages traduites :
@@ -584,6 +581,10 @@ async def download_document(
     if data is None:
         async def _rendre() -> bytes:
             async with memoire.rendus.place_async():
+                if retirer and livrables is None and ext == "docx":
+                    # Le rendu de l'aperçu (en cache) : le fichier livré lui
+                    # est identique.
+                    return await _rendu_pdf_complet(doc, ext, trad)
                 return await run_in_threadpool(_build)
         # Demandes identiques simultanées (double clic, deux onglets) : un seul
         # rendu, partagé. La date de la traduction entre dans la clé : une
@@ -796,7 +797,15 @@ def _entetes_pages(job: dict | None, doc_id: str) -> dict[str, str]:
     }
 
 
-def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
+async def _convertir_async(data: bytes, ext: str) -> bytes:
+    """Conversion en PDF dont le tour LibreOffice s'attend dans la coroutine :
+    seule la conversion elle-même occupe un thread."""
+    async with tour_conversion(data, ext) as tour_pris:
+        return await run_in_threadpool(convert_to_pdf_bytes, data, ext,
+                                       tour_pris=tour_pris)
+
+
+async def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
     """Rendu INTÉGRAL, en PDF, CONSERVÉ. Un seul à la fois par document.
 
     Le verrou n'est pas une précaution de style : sans lui, deux requêtes
@@ -804,17 +813,23 @@ def _rendu_pdf_complet(doc: Document, ext: str, trad: str) -> bytes:
     réinjections PPTX dans deux moteurs, deux conversions LibreOffice, pour
     un seul résultat. Le second entrant retrouve ici le cache déjà écrit.
     Un partiel, lui, n'est ni lu ni écrit dans le cache (voir `_traduction`).
+
+    En deux temps (docs/etude-9.8-rendu-word-file.md) : le verrou du document
+    et la place LibreOffice s'attendent dans la coroutine ; seules la
+    reconstruction et la conversion occupent un thread. Avant, N aperçus Word
+    file pleine retenaient N threads à attendre.
     """
-    with render_cache.build_lock(trad):
+    async with render_cache.build_lock_async(trad):
         cached = render_cache.cache_valid(trad, ext)
         if cached:
-            with open(cached, "rb") as f:
-                return f.read()
+            return await run_in_threadpool(_lire, cached)
         marque, avant = render_cache.marque_polices(), render_cache.mtime_de(trad)
-        data = _render_or_404(doc, ext, only_pages=None, trad=trad)
+        data = await run_in_threadpool(_render_or_404, doc, ext,
+                                       only_pages=None, trad=trad)
         if ext != "pdf":
-            data = convert_to_pdf_bytes(data, ext)
-        render_cache.store_render(data, trad, marque, avant, ext=ext)
+            data = await _convertir_async(data, ext)
+        await run_in_threadpool(render_cache.store_render, data, trad, marque,
+                                avant, ext=ext)
         return data
 
 
@@ -963,16 +978,17 @@ async def preview_document(
             except OSError:
                 pass        # cache effacé entre-temps : rendu normal
 
-    def _build_complet() -> bytes:
+    async def _build_complet() -> bytes:
         """Rendu INTÉGRAL, en PDF. Partiel : jamais conservé (voir `_traduction`)."""
         if livrables is not None:
-            data = _render_or_404(doc, ext, only_pages=livrables, trad=trad)
-            return convert_to_pdf_bytes(data, ext) if ext != "pdf" else data
-        return _rendu_pdf_complet(doc, ext, trad)
+            data = await run_in_threadpool(_render_or_404, doc, ext,
+                                           only_pages=livrables, trad=trad)
+            return await _convertir_async(data, ext) if ext != "pdf" else data
+        return await _rendu_pdf_complet(doc, ext, trad)
 
     if fenetre is None:
         async with memoire.rendus.place_async():
-            data = await run_in_threadpool(_build_complet)
+            data = await _build_complet()
         if not clear:
             async with memoire.rasterisation.place_async():
                 data = await run_in_threadpool(rasterize_for_trial, data, cibles,

@@ -39,6 +39,8 @@ lenteur, jamais en erreur.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import glob
 import logging
 import os
@@ -189,6 +191,38 @@ def build_lock(translation_path: str) -> threading.Lock:
             lock = threading.Lock()
             _locks[translation_path] = lock
         return lock
+
+
+_verrous_async: dict[str, list] = {}    # chemin -> [asyncio.Lock, utilisateurs]
+
+
+@contextlib.asynccontextmanager
+async def build_lock_async(translation_path: str):
+    """`build_lock` pris depuis une coroutine SANS occuper de thread à
+    l'attendre : dix aperçus du même Word en attente ne retiennent aucun thread
+    du serveur. Les coroutines d'un même document se suivent sur un verrou
+    asynchrone ; celle en tête prend `build_lock` sans bloquer (essais espacés),
+    ce qui l'exclut aussi des rendus synchrones (rendu de fond, téléchargement
+    PDF) du même document."""
+    with _locks_guard:
+        entree = _verrous_async.setdefault(translation_path, [asyncio.Lock(), 0])
+        entree[1] += 1
+    try:
+        async with entree[0]:
+            verrou = build_lock(translation_path)
+            pause = 0.01
+            while not verrou.acquire(blocking=False):
+                await asyncio.sleep(pause)
+                pause = min(pause * 2, 0.2)
+            try:
+                yield
+            finally:
+                verrou.release()
+    finally:
+        with _locks_guard:
+            entree[1] -= 1
+            if entree[1] == 0:
+                _verrous_async.pop(translation_path, None)
 
 
 # ── Construction en arrière-plan ─────────────────────────────────────────────
