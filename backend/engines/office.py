@@ -69,6 +69,12 @@ def find_soffice() -> str | None:
 
 SOFFICE_PATH = find_soffice()
 
+# Délai d'UNE conversion LibreOffice. 120 s suffisent depuis le découpage des
+# gros PPTX par lots (~10 s par lot de 10 diapositives) ; un deck entier d'un
+# bloc pouvait prendre ~10 min. none/0 = aucune limite.
+_delai = (os.getenv("LIBREOFFICE_DELAI_S") or "120").strip().lower()
+LIBREOFFICE_DELAI_S: int | None = (int(_delai) or None) if _delai.isdigit() else None
+
 
 # ── Profil PERSISTANT ────────────────────────────────────────────────────────
 # LibreOffice construit son profil utilisateur au démarrage. Le recréer à chaque
@@ -124,25 +130,6 @@ def _cmd(src_path: str, outdir: str, fmt: str = "pdf") -> list[str]:
     ]
 
 
-def convert_file_to_pdf(src_path: str, outdir: str, timeout: int = 600) -> str:
-    """Convertit UN fichier déjà sur disque. Retourne le chemin du PDF produit.
-
-    Utile quand la source existe déjà — l'aperçu progressif écrit son PPTX
-    partiel sur disque, et le relire en mémoire pour le réécrire ailleurs ne
-    servirait à rien.
-    """
-    if not SOFFICE_PATH:
-        raise RuntimeError("LibreOffice est requis pour convertir ce format en PDF.")
-    with preview_lock:
-        proc = subprocess.run(_cmd(src_path, outdir), capture_output=True,
-                              timeout=timeout)
-    out = os.path.join(outdir, os.path.splitext(os.path.basename(src_path))[0] + ".pdf")
-    if proc.returncode != 0 or not os.path.exists(out):
-        err = proc.stderr.decode("utf-8", "ignore")[:300]
-        raise RuntimeError(f"Conversion LibreOffice échouée : {err}")
-    return out
-
-
 def convert_to_pdf(file_bytes: bytes, ext: str) -> bytes:
     """Convertit un document en PDF. Lève si la conversion échoue.
 
@@ -163,7 +150,7 @@ def convert_to_pdf(file_bytes: bytes, ext: str) -> bytes:
             f.write(file_bytes)
         with preview_lock:
             proc = subprocess.run(_cmd(src_path, tmp), capture_output=True,
-                                  timeout=120)
+                                  timeout=LIBREOFFICE_DELAI_S)
         out_path = os.path.join(tmp, "input.pdf")
         if proc.returncode != 0 or not os.path.exists(out_path):
             err = proc.stderr.decode("utf-8", "ignore")[:300]
@@ -172,7 +159,8 @@ def convert_to_pdf(file_bytes: bytes, ext: str) -> bytes:
             return f.read()
 
 
-def convertir(octets: bytes, ext_source: str, ext_cible: str, timeout: int = 120) -> bytes:
+def convertir(octets: bytes, ext_source: str, ext_cible: str,
+              timeout: int | None = LIBREOFFICE_DELAI_S) -> bytes:
     """Convertit un document d'un format Office vers un autre (xls -> xlsx, ...).
 
     Même mécanique que `convert_to_pdf` : profil partagé, `preview_lock`, dossier

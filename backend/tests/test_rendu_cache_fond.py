@@ -25,7 +25,7 @@ def main():
                     t.name.startswith("render-cache-") for t in threading.enumerate()):
                 time.sleep(0.05)
             assert appels, "Le rendu d'arrière-plan doit appeler render_translation_bytes"
-            assert render_cache.cache_valid(trad), "Le rendu complet doit être mis en cache"
+            assert render_cache.cache_valid(trad, "pdf"), "Le rendu complet doit être mis en cache"
     finally:
         documents.render_translation_bytes = vrai
     print("PASS: rendu d'arrière-plan construit et mis en cache")

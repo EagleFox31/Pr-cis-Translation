@@ -138,6 +138,9 @@ export default function InviteModal() {
               defaultValue: 'Vous avez déjà invité {{emails}} plusieurs fois cette semaine.' })
           : t('invite.resend_wait_body', { emails: d.emails.join(', '), count: d.minutes ?? 1,
               defaultValue: 'Invitation déjà envoyée à {{emails}}. Réessayez dans {{count}} min.' }));
+    } else if (res?.status === 429 && (res.data as { detail?: unknown } | null)?.detail === 'trop_de_requetes') {
+      // Limite de débit (quelques envois par minute), pas le quota du jour.
+      showToast('error', t('invite.error_title', 'Envoi impossible'), t('server_errors.rate_limited'));
     } else if (res?.status === 429) {
       showToast('error', t('invite.limit_title', 'Limite atteinte'),
         t('invite.limit_body', 'Vous avez atteint le nombre d’invitations du jour. Réessayez demain.'));

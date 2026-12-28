@@ -473,7 +473,9 @@ export default function TranslationSection({
             marginTop: '8px', fontSize: '11.5px', color: 'var(--gray-500)',
           }}>
             <Loader2 size={12} strokeWidth={2} />
-            {t('story.upload_progress', { pct: depot.pct, defaultValue: 'Envoi du fichier : {{pct}} %' })}
+            {depot.attente
+              ? t('story.upload_retry', { secondes: depot.attente, defaultValue: 'Serveur très sollicité : l’envoi reprendra tout seul d’ici {{secondes}} s.' })
+              : t('story.upload_progress', { pct: depot.pct, defaultValue: 'Envoi du fichier : {{pct}} %' })}
           </span>
         )}
         {!file && !isTranslating && (
