@@ -5,8 +5,8 @@ Ce qui vit dans `translations/{empreinte}/`, du plus précieux au plus jetable :
 1. L'ORIGINAL et la TRADUCTION (`pages*.json`, `translated*.json`) : la seule
    chose qui a coûté des appels IA. Gardés tant qu'un Document y renvoie.
 2. Les RENDUS en cache (`<traduction>.render.<version>.pdf`) : recalculables
-   à tout moment depuis 1. Seule la version courante du moteur sert ; les
-   autres sont introuvables par construction (cf. render_cache.py).
+   à tout moment depuis 1. Seule la version courante du moteur de leur format
+   sert ; les autres sont introuvables par construction (cf. render_cache.py).
 3. Les sorties de JOB (`render*_<job>.ext`, `partial*_<job>.pdf`) :
    transitoires, propres à un job vivant en mémoire.
 
@@ -70,15 +70,32 @@ def _effacer(path: str, compte: dict, cle: str) -> None:
         pass
 
 
-def balayer_magasin(references: set[str], version_moteur: str,
+def _versions_de(traduction: str, versions: dict[str, str]) -> set[str]:
+    """Versions de rendu valables à côté de cette traduction.
+
+    `pages*.json` est une traduction PDF : seul le moteur PDF la rend.
+    `translated*.json` est une traduction Office : son rendu porte le nom de
+    son moteur (`pptx-…`, `docx-…`). Un ancien rendu Office nommé d'après le
+    moteur PDF n'est plus jamais lu : il part (M3). Un dossier d'empreinte ne
+    contient qu'un seul format : la version courante de n'importe quel moteur
+    Office suffit donc à garder un rendu `translated*.json`."""
+    nom = traduction[len("reprise_"):] if traduction.startswith("reprise_") else traduction
+    if nom.startswith("pages"):
+        return {versions["pdf"]} if "pdf" in versions else set()
+    return {v for f, v in versions.items() if f != "pdf"}
+
+
+def balayer_magasin(references: set[str], versions: dict[str, str],
                     magasin: str = TRANSLATIONS_DIR,
                     maintenant: float | None = None) -> dict:
     """Balaye le magasin. À n'appeler QUE sans job vivant (au démarrage).
 
     `references` : chemins (réels, normalisés) cités par un Document, original
-    ou traduction. Une racine dont aucun n'est cité part entière. Dans une
-    racine citée, on efface les sorties de job, les rendus d'une autre version
-    du moteur ou d'une traduction disparue, et les traductions que plus rien ne
+    ou traduction. `versions` : version de rendu courante par format
+    (`render_cache.versions_rendu`). Une racine dont aucun n'est cité part
+    entière. Dans une racine citée, on efface les sorties de job, les rendus
+    qu'une autre version du moteur de leur format a produits ou d'une
+    traduction disparue, et les traductions que plus rien ne
     cite depuis `TRADUCTION_ORPHELINE_GRACE_S` (délai laissé à une relance
     après échec, qui reprend les pages déjà traduites au lieu de les repayer).
     """
@@ -91,6 +108,16 @@ def balayer_magasin(references: set[str], version_moteur: str,
 
     for nom in os.listdir(magasin):
         racine = os.path.join(magasin, nom)
+        # Brouillon d'original d'une demande interrompue (processus arrêté) :
+        # la demande l'efface elle-même sinon. Une heure laisse finir la plus
+        # lente des demandes encore en cours.
+        if nom.endswith(".part") and os.path.isfile(racine):
+            try:
+                if maintenant - os.path.getmtime(racine) > 3600:
+                    os.remove(racine)
+            except OSError:
+                pass
+            continue
         if not _RACINE_JOB.match(nom) or not os.path.isdir(racine):
             continue
         prefixe = os.path.normcase(os.path.realpath(racine)) + os.sep
@@ -107,7 +134,9 @@ def balayer_magasin(references: set[str], version_moteur: str,
             for f in sorted(fichiers, key=lambda n: not _TRADUCTION.match(n)):
                 chemin = os.path.join(dossier, f)
                 cle = os.path.normcase(os.path.realpath(chemin))
-                if _SORTIE_JOB.match(f):
+                if (_SORTIE_JOB.match(f) or (
+                        os.path.basename(dossier).endswith(".pages")
+                        and _SORTIE_JOB.match(os.path.basename(dossier)[:-6]))):
                     _effacer(chemin, compte, "sorties_job")
                 elif m := _TABLE_IMAGES.match(f):
                     if not os.path.isfile(os.path.join(dossier, m["trad"])):
@@ -120,9 +149,19 @@ def balayer_magasin(references: set[str], version_moteur: str,
                     _effacer(chemin, compte, "traductions")
                 elif m := _RENDU_CACHE.match(f):
                     trad = os.path.join(dossier, m["trad"])
-                    if (m["version"] != version_moteur or f.endswith(".tmp")
+                    if (m["version"] not in _versions_de(m["trad"], versions)
+                            or f.endswith(".tmp")
                             or not os.path.isfile(trad)):
                         _effacer(chemin, compte, "rendus")
+                elif f.endswith(".tmp"):
+                    # Temporaire d'`ecrire_atomiquement` laissé par un processus
+                    # arrêté en pleine écriture. Une heure laisse finir toute
+                    # écriture encore en cours.
+                    try:
+                        if maintenant - os.path.getmtime(chemin) > 3600:
+                            _effacer(chemin, compte, "sorties_job")
+                    except OSError:
+                        pass
                 elif _TRADUCTION.match(f) and cle not in refs:
                     try:
                         age = maintenant - os.path.getmtime(chemin)
@@ -181,17 +220,36 @@ def _elaguer_dossiers_vides(racine: str) -> None:
 
 
 def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
-                    dossier: str = PREVIEW_CACHE_DIR) -> int:
-    """Borne `_previews` : efface les conversions les moins récemment servies.
+                    dossier: str = PREVIEW_CACHE_DIR,
+                    orphelins_apres: float = 3600.0) -> int:
+    """Borne un dossier de cache : efface les fichiers les moins récemment servis.
 
-    Ce cache d'aperçus Office n'avait aucune purge. Une conversion effacée se
-    refait (LibreOffice) à la prochaine demande : on perd du temps, jamais de
-    donnée. Renvoie le nombre de fichiers effacés.
+    Sert aux aperçus Office (`_previews`, conversions LibreOffice) et aux pages
+    filigranées (`_filigranes`). Un fichier effacé se refait à la prochaine
+    demande : on perd du temps, jamais de donnée. Renvoie le nombre de fichiers
+    effacés.
+
+    `<empreinte>.pdf` a pour compagnon `<empreinte>.pages/` (l'original servi
+    page par page) : compté et effacé avec lui. Un dossier de pages sans PDF
+    (conversion abandonnée) est effacé au bout de `orphelins_apres` secondes ;
+    plus tôt, sa conversion peut encore être en cours.
     """
+    import shutil
+    import time
     try:
         noms = os.listdir(dossier)
     except OSError:
         return 0
+
+    def taille_dossier(d: str) -> int:
+        total = 0
+        for n in os.listdir(d):
+            try:
+                total += os.stat(os.path.join(d, n)).st_size
+            except OSError:
+                pass
+        return total
+
     fichiers = []
     for n in noms:
         p = os.path.join(dossier, n)
@@ -200,10 +258,23 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
         except OSError:
             continue
         if os.path.isfile(p):
-            fichiers.append((st.st_mtime, st.st_size, p))
-    total = sum(t for _, t, _ in fichiers)
+            taille = st.st_size
+            compagnon = os.path.splitext(p)[0] + ".pages" if n.endswith(".pdf") else None
+            if compagnon and os.path.isdir(compagnon):
+                try:
+                    taille += taille_dossier(compagnon)
+                except OSError:
+                    pass
+            else:
+                compagnon = None
+            fichiers.append((st.st_mtime, taille, p, compagnon))
+        elif n.endswith(".pages") and os.path.isdir(p):
+            if (not os.path.isfile(p[:-len(".pages")] + ".pdf")
+                    and time.time() - st.st_mtime > orphelins_apres):
+                shutil.rmtree(p, ignore_errors=True)
+    total = sum(t for _, t, _, _ in fichiers)
     efface = 0
-    for _, taille, p in sorted(fichiers):    # plus ancien d'abord
+    for _, taille, p, compagnon in sorted(fichiers):    # plus ancien d'abord
         if total <= max_octets:
             break
         try:
@@ -211,7 +282,9 @@ def limiter_apercus(max_octets: int = PREVIEW_CACHE_MAX_BYTES,
             total -= taille
             efface += 1
         except OSError:
-            pass
+            continue
+        if compagnon:
+            shutil.rmtree(compagnon, ignore_errors=True)
     return efface
 
 
@@ -221,13 +294,21 @@ async def balayer_au_demarrage() -> None:
     AUCUNE racine : ne pas savoir qui tient à un fichier n'autorise pas à
     l'effacer."""
     import asyncio
+    # Le cache du filigrane ne tient à aucune ligne de la base : sa borne passe
+    # AVANT les arrêts ci-dessous (base injoignable, magasin d'une autre base).
+    try:
+        from app.services.trial_preview import borner
+        if n := await asyncio.to_thread(borner):
+            logger.info(f"Cache du filigrane : {n} page(s) effacée(s) (plafond).")
+    except Exception as e:
+        logger.warning(f"Borne du cache du filigrane impossible : {e}")
     try:
         from sqlalchemy import select
         from app.config import DATABASE_URL
         from app.core.database import async_session
         from app.models import Document
         from app.services.jobs import STATUTS_REPRENABLES
-        from engines.pdf.version import ENGINE_VERSION
+        from app.services import render_cache
         if not magasin_appartient_a(identite_base(DATABASE_URL)):
             logger.warning(
                 "Ménage du magasin ignoré : il appartient à une autre base "
@@ -248,7 +329,8 @@ async def balayer_au_demarrage() -> None:
         from app.services.documents import chemin_traduction_du_document
         refs = {p for ligne in lignes for p in ligne if p}
         refs |= {p for d in interrompus if (p := chemin_traduction_du_document(d))}
-        compte = await asyncio.to_thread(balayer_magasin, refs, ENGINE_VERSION)
+        compte = await asyncio.to_thread(balayer_magasin, refs,
+                                         render_cache.versions_rendu())
         apercus = await asyncio.to_thread(limiter_apercus)
     except Exception as e:
         logger.warning(f"Ménage du magasin impossible : {e}")

@@ -143,6 +143,18 @@ def matiere_fiche_pdf(doc, n_pages=15):
     return titres, textes
 
 
+def texte_integral_pdf(doc):
+    """Texte de CHAQUE page du PDF ouvert (fitz), pour le glossaire du
+    document : un terme d'une page éloignée doit y figurer aussi."""
+    textes = []
+    for page in doc:
+        try:
+            textes.extend(t for t in page.get_text().split("\n") if t.strip())
+        except Exception:
+            continue
+    return textes
+
+
 def _hors_service():
     from engines.translation_ai import hors_service
     return hors_service()
@@ -398,18 +410,29 @@ def coherence_document(pages, target_lang="fr", fiche="", progress=None):
                 paires.append((page, el, tagged))
     incoherents = runtags.termes_incoherents(
         (src, el["tr_tagged"]) for _p, el, src in paires)
-    if not incoherents:
+    univoques = runtags.glossaire_univoque(runtags.separer_fiche(fiche)[1])
+    if not incoherents and not univoques:
         return set()
 
     par_page = {}                               # id(page) -> (page, [(el, it)])
     for k, (page, el, src) in enumerate(paires):
-        termes = runtags.termes_a_reprendre(src, el["tr_tagged"], incoherents)
-        if not termes:
+        consignes = []
+        termes = runtags.termes_a_reprendre(
+            src, el["tr_tagged"], incoherents) if incoherents else []
+        if termes:
+            consignes.append(runtags.CONSIGNE_COHERENCE.format(
+                termes=", ".join(termes), precedente=el["tr_tagged"]))
+        # Terme du glossaire employé dans la source, absent de la traduction.
+        ecarts = runtags.ecarts_glossaire(src, el["tr_tagged"], univoques)
+        if ecarts:
+            consignes.append(runtags.CONSIGNE_GLOSSAIRE.format(
+                termes=runtags.termes_glossaire(ecarts),
+                precedente=el["tr_tagged"]))
+        if not consignes:
             continue
         it = {"id": f"c{page['page_num']}_{k}",
               "text": src,
-              "consigne": runtags.CONSIGNE_COHERENCE.format(
-                  termes=", ".join(termes), precedente=el["tr_tagged"])}
+              "consigne": "\n\n".join(consignes)}
         par_page.setdefault(id(page), (page, []))[1].append((el, it))
     if not par_page:
         return set()
@@ -419,7 +442,8 @@ def coherence_document(pages, target_lang="fr", fiche="", progress=None):
     lang_name = tr.lang_name(target_lang)
     if progress:
         progress(f"cohérence : {sum(len(v[1]) for v in par_page.values())} "
-                 f"paragraphe(s) repris ({len(incoherents)} terme(s)).")
+                 f"paragraphe(s) vérifié(s) contre le document et son "
+                 f"glossaire.")
     touchees = set()
     for page, couples in par_page.values():
         support = _page_support(page)

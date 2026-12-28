@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import { authHeader, refreshAccessToken } from '../services/api';
-import { postAvecFichier } from '../services/depot';
+import { postAvecFichier, reessayerSiSature } from '../services/depot';
 
 const API_KEY = import.meta.env.VITE_API_KEY || '';
 const API_BASE = import.meta.env.VITE_API_BASE || '';
@@ -47,8 +47,8 @@ export function useAnalyseImages(file: File | null, active: boolean) {
     (async () => {
       let analyse: AnalyseImages | null = null;
       try {
-        let res = await envoyer();
-        if (res.status === 401 && await refreshAccessToken()) res = await envoyer();
+        let res = await reessayerSiSature(envoyer, ctrl.signal);
+        if (res.status === 401 && await refreshAccessToken()) res = await reessayerSiSature(envoyer, ctrl.signal);
         if (res.ok) analyse = await res.json();
       } catch { /* option non proposée */ }
       if (!ctrl.signal.aborted) setResultat({ file, analyse });

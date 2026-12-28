@@ -22,6 +22,10 @@ from app.config import TRANSLATIONS_DIR, logger
 DOSSIER = os.path.join(TRANSLATIONS_DIR, "_depots")
 CONSERVATION_S = 24 * 3600
 PURGE_TOUS_S = 3600
+# Envois en cours d'écriture (`_recu_*`) : jamais touchés tant qu'ils sont
+# récents ; un reste d'envoi coupé est effacé au bout d'une heure.
+RECU_CONSERVATION_S = 3600
+PREFIXE_RECU = "_recu_"
 _ID = re.compile(r"^[a-f0-9]{32}$")
 _derniere_purge = 0.0
 
@@ -48,9 +52,9 @@ def creer(user_id: int, nom: str, flux_vers) -> str:
     return depot_id
 
 
-def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
-    """(nom, contenu) du dépôt, ou None s'il n'existe plus, a expiré ou
-    appartient à un autre compte (même réponse : on ne dit pas lequel)."""
+def taille(depot_id: str, user_id: int) -> tuple[str, int] | None:
+    """(nom, taille en octets) du dépôt, sans le lire ; None dans les mêmes cas
+    que `lire`. Sert à estimer la mémoire d'une lecture avant de la faire."""
     dossier = _chemin(depot_id)
     if not dossier:
         return None
@@ -59,15 +63,46 @@ def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
             meta = json.load(f)
         if meta.get("user_id") != user_id or time.time() - meta.get("cree", 0) > CONSERVATION_S:
             return None
-        with open(os.path.join(dossier, "fichier"), "rb") as f:
-            return meta.get("nom") or "", f.read()
+        return meta.get("nom") or "", os.stat(os.path.join(dossier, "fichier")).st_size
     except (OSError, ValueError):
+        return None
+
+
+def fichier(depot_id: str, user_id: int) -> tuple[str, str] | None:
+    """(nom, chemin du fichier) du dépôt, sans le lire ; None dans les mêmes
+    cas que `lire`. Le fichier d'un dépôt n'est jamais réécrit : on peut le
+    lire à la demande pendant toute la requête."""
+    dossier = _chemin(depot_id)
+    if not dossier:
+        return None
+    try:
+        with open(os.path.join(dossier, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("user_id") != user_id or time.time() - meta.get("cree", 0) > CONSERVATION_S:
+            return None
+        chemin = os.path.join(dossier, "fichier")
+        return (meta.get("nom") or "", chemin) if os.path.isfile(chemin) else None
+    except (OSError, ValueError):
+        return None
+
+
+def lire(depot_id: str, user_id: int) -> tuple[str, bytes] | None:
+    """(nom, contenu) du dépôt, ou None s'il n'existe plus, a expiré ou
+    appartient à un autre compte (même réponse : on ne dit pas lequel)."""
+    trouve = fichier(depot_id, user_id)
+    if trouve is None:
+        return None
+    try:
+        with open(trouve[1], "rb") as f:
+            return trouve[0], f.read()
+    except OSError:
         return None
 
 
 def purger(maintenant: float | None = None) -> int:
     """Efface les dépôts de plus de 24 heures (et les restes d'un envoi coupé)."""
-    limite = (maintenant or time.time()) - CONSERVATION_S
+    maintenant = maintenant or time.time()
+    limite = maintenant - CONSERVATION_S
     n = 0
     try:
         noms = os.listdir(DOSSIER)
@@ -75,6 +110,14 @@ def purger(maintenant: float | None = None) -> int:
         return 0
     for nom in noms:
         dossier = os.path.join(DOSSIER, nom)
+        if nom.startswith(PREFIXE_RECU):
+            # Fichier d'un envoi : récent, il est peut-être encore en cours.
+            try:
+                if os.path.getmtime(dossier) < maintenant - RECU_CONSERVATION_S:
+                    os.remove(dossier)
+            except OSError:
+                pass
+            continue
         try:
             if os.path.getmtime(dossier) < limite:
                 shutil.rmtree(dossier)

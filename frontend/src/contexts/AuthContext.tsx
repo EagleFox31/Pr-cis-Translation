@@ -6,6 +6,7 @@ import api, {
   setTokens, onTokensRefreshed, onForceLogout, jetonRefuse, attendre, ATTENTES_REPRISE_MS,
 } from '../services/api';
 import i18n from '../i18n';
+import { messageServeur } from '../lib/erreurServeur';
 
 export interface AuthUser {
   id: string;
@@ -105,19 +106,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (email: string, turnstileToken?: string) => {
     const res = await api.post('/api/auth/login', { email, turnstile_token: turnstileToken });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_generic') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_generic')) };
     return { ok: true }; // code envoyé, pas encore connecté
   }, []);
 
   const register = useCallback(async (email: string, name?: string, turnstileToken?: string) => {
     const res = await api.post('/api/auth/register', { email, name, turnstile_token: turnstileToken });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_generic') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_generic')) };
     return { ok: true }; // code envoyé
   }, []);
 
   const verifyCode = useCallback(async (email: string, code: string) => {
     const res = await api.post('/api/auth/verify-email', { email, code });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_code_invalid') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_code_invalid')) };
     const d = res.data as any;
     saveTokens(d.access_token, d.refresh_token);
     setTokens(d.access_token, d.refresh_token);
@@ -132,7 +133,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   /** Ouvre la session immédiatement — aucun aller-retour par la boîte mail. */
   const loginPassword = useCallback(async (email: string, password: string) => {
     const res = await api.post('/api/auth/login-password', { email, password });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_credentials') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_credentials')) };
     const d = res.data as any;
     saveTokens(d.access_token, d.refresh_token);
     setTokens(d.access_token, d.refresh_token);
@@ -143,7 +144,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   /** Inscription avec mot de passe : l'email reste à vérifier par code. */
   const registerPassword = useCallback(async (email: string, password: string, name?: string, turnstileToken?: string) => {
     const res = await api.post('/api/auth/register-password', { email, password, name, turnstile_token: turnstileToken });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_generic') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_generic')) };
     return { ok: true }; // code envoyé
   }, []);
 
@@ -154,7 +155,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   /** Nouveau mot de passe contre un code reçu par email → session ouverte. */
   const resetPassword = useCallback(async (email: string, code: string, password: string) => {
     const res = await api.post('/api/auth/reset-password', { email, code, password });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_code_invalid') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_code_invalid')) };
     const d = res.data as any;
     saveTokens(d.access_token, d.refresh_token);
     setTokens(d.access_token, d.refresh_token);
@@ -164,7 +165,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const googleAuth = useCallback(async (credential: string) => {
     const res = await api.post('/api/auth/google', { credential });
-    if (!res.ok) return { ok: false, error: (res.data as any)?.detail || i18n.t('auth.err_google') };
+    if (!res.ok) return { ok: false, error: messageServeur(res.data, i18n.t('auth.err_google')) };
     const d = res.data as any;
     saveTokens(d.access_token, d.refresh_token);
     setTokens(d.access_token, d.refresh_token);

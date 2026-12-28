@@ -454,17 +454,25 @@ class TranslatorAI:
                   f"\n\n{json.dumps(items, ensure_ascii=False)}")
         cadre = cadre or {}
         # Page entière déjà dans le lot : son texte n'apprendrait rien.
+        # Fiche = description (constante : prompt système, mis en cache) +
+        # glossaire, dont seules les entrées présentes dans CE lot partent
+        # (message utilisateur).
+        description, glossaire = runtags.separer_fiche(cadre.get("fiche"))
+        utiles = runtags.glossaire_pour(
+            glossaire, "\n".join(b["text"] for b in batch)) if glossaire else []
+        if utiles:
+            prompt = runtags.bloc_glossaire(utiles) + "\n\n" + prompt
         if cadre.get("page") and len(batch) < cadre.get("n_page", 0):
             prompt = ("CONTEXTE DE LA PAGE — texte complet dans l'ordre de "
                       "lecture, titres marqués « # ». Il sert à COMPRENDRE les "
                       "fragments ; ne le traduis pas, ne le renvoie pas.\n"
                       f"<<<\n{cadre['page']}\n>>>\n\n" + prompt)
         systeme = self.system_instruction
-        if cadre.get("fiche"):
+        if description:
             systeme += ("\n\nFICHE DU DOCUMENT — sert à choisir les mots "
                         "justes (domaine, pays, registre). Elle ne s'ajoute "
                         "JAMAIS au texte : aucune explication, parenthèse ni "
-                        f"équivalent absent de la source.\n{cadre['fiche']}")
+                        f"équivalent absent de la source.\n{description}")
 
         for attempt in range(retries):
             try:
@@ -701,42 +709,80 @@ class TranslatorAI:
         return cls._LANG_NAMES.get(base, code)
 
     def fiche_document(self, titres, textes, target_lang, model=None,
-                       progress_callback=None):
-        """FICHE DE DOCUMENT : un appel, sans réflexion, qui DÉCRIT le document
-        (nature, pays et système d'origine, public, registre, termes propres et
-        le mot à employer pour chacun en langue cible). Elle oriente le choix
-        des mots de chaque lot ; elle ne traduit rien.
-
-        `titres` : intitulés repérés par la mise en page ; `textes` : tout le
-        texte, dont on prend un échantillon RÉPARTI. Renvoie "" en cas
-        d'échec : sans fiche la traduction se fait comme avant, elle n'est
-        jamais bloquée pour autant."""
+                       progress_callback=None, textes_complets=None):
+        """FICHE DE DOCUMENT, écrite avant la première page :
+          • une DESCRIPTION (nature, pays et système d'origine, public,
+            registre, conventions d'écriture), sur un échantillon réparti ;
+          • un GLOSSAIRE tiré du texte ENTIER (`textes_complets`, à défaut
+            `textes`) : terme source, SENS dans ce document, traduction
+            retenue — cf. runtags, « GLOSSAIRE DU DOCUMENT ».
+        Les deux en parallèle, sans réflexion : le délai reste celui d'un
+        appel. Renvoie la chaîne de fiche (runtags.joindre_fiche), "" en cas
+        d'échec : la traduction se fait alors comme avant, jamais bloquée."""
         titres = [" ".join(t.split()) for t in titres if t and t.strip()][:60]
         corps = echantillon_reparti(textes)
         if not titres and not corps:
             return ""
         nom = decouper_modele(model or self.model)[0]   # jamais de réflexion
+        morceaux = self._morceaux_glossaire(
+            textes if textes_complets is None else textes_complets)
+        with ThreadPoolExecutor(max_workers=min(8, len(morceaux) + 1)) as pool:
+            f_desc = pool.submit(self._description_document, titres, corps,
+                                 target_lang, nom, progress_callback,
+                                 not morceaux)
+            f_termes = [pool.submit(self._termes_morceau, m, target_lang, nom,
+                                    progress_callback) for m in morceaux]
+            listes = [f.result() for f in f_termes]
+            description = f_desc.result()
+        if morceaux and all(l is None for l in listes):
+            # Glossaire impossible : la description reprend les termes, comme
+            # avant le glossaire.
+            description = self._description_document(
+                titres, corps, target_lang, nom, progress_callback, True)
+        entrees = self._fusionner_glossaire(
+            [l for l in listes if l], target_lang, nom, progress_callback)
+        return runtags.joindre_fiche(description, entrees)
+
+    # Morceaux du texte entier envoyés pour le glossaire.
+    _GLOSSAIRE_MORCEAU = 8000
+    _GLOSSAIRE_MORCEAUX = 12
+    _GLOSSAIRE_MAX = 200
+
+    def _morceaux_glossaire(self, textes):
+        textes = [" ".join(t.split()) for t in textes if t and t.strip()]
+        budget = self._GLOSSAIRE_MORCEAU * self._GLOSSAIRE_MORCEAUX
+        if sum(len(t) for t in textes) > budget:
+            textes = echantillon_reparti(textes, budget)
+        morceaux, cur, taille = [], [], 0
+        for t in textes:
+            if cur and taille + len(t) > self._GLOSSAIRE_MORCEAU:
+                morceaux.append("\n".join(cur))
+                cur, taille = [], 0
+            cur.append(t[:self._GLOSSAIRE_MORCEAU])
+            taille += len(t) + 1
+        if cur:
+            morceaux.append("\n".join(cur))
+        return morceaux[:self._GLOSSAIRE_MORCEAUX]
+
+    def _description_document(self, titres, corps, target_lang, nom,
+                              progress_callback, avec_termes):
+        langue = self.lang_name(target_lang)
+        termes = (
+            "- termes PROPRES à ce contexte : pour chacun, le terme UNIQUE à "
+            f"employer en {langue}, jamais une explication. "
+            + self._REGLE_TERMES + "\n") if avec_termes else ""
         consigne = (
             "Voici des extraits d'un document à traduire vers "
-            f"{self.lang_name(target_lang)}. Ne traduis RIEN : décris-le pour "
+            f"{langue}. Ne traduis RIEN : décris-le pour "
             "le traducteur, en français, en 150 mots au plus :\n"
             "- nature du document, domaine, pays et système d'origine "
             "(scolaire, juridique, administratif…), public, registre ;\n"
-            "- termes PROPRES à ce contexte : pour chacun, le terme UNIQUE à "
-            f"employer en {self.lang_name(target_lang)}, jamais une "
-            "explication. Notion technique ou courante : son terme usuel. "
-            "Diplôme, examen, institution, grade, titre ou désignation "
-            "administrative du système d'origine : son NOM OFFICIEL conservé "
-            "(sigle compris) mais ses mots communs TRADUITS (spécialité, "
-            "matière, langue : « Licence de Droit » donne en anglais "
-            "« Licence in Law ») — JAMAIS le diplôme ou l'organisme "
-            "« équivalent » d'un autre pays, qui changerait le fait rapporté. "
-            "Les seuls termes ambigus ou propres ; pas le vocabulaire banal.\n"
+            + termes +
             "- document en PLUSIEURS langues (même contenu en deux versions) : "
             "chaque notion reçoit UN SEUL terme cible, quelle que soit la "
             "version où elle apparaît ;\n"
             "- conventions d'écriture à tenir partout en "
-            f"{self.lang_name(target_lang)} : séparateur des milliers, "
+            f"{langue} : séparateur des milliers, "
             "références d'articles et de textes, dates.\n"
             'Réponds en JSON : {"fiche": "..."}.\n\n'
             "TITRES :\n" + "\n".join(titres) +
@@ -753,6 +799,105 @@ class TranslatorAI:
             if progress_callback:
                 progress_callback(f"⚠️ Fiche de document indisponible : {e}")
             return ""
+
+    _REGLE_TERMES = (
+        "Notion technique ou courante : son terme usuel. "
+        "Diplôme, examen, institution, grade, titre ou désignation "
+        "administrative du système d'origine : son NOM OFFICIEL conservé "
+        "(sigle compris) mais ses mots communs TRADUITS (spécialité, "
+        "matière, langue : « Licence de Droit » donne en anglais "
+        "« Licence in Law ») — JAMAIS le diplôme ou l'organisme "
+        "« équivalent » d'un autre pays, qui changerait le fait rapporté. "
+        "Les seuls termes ambigus ou propres ; pas le vocabulaire banal.")
+
+    def _termes_morceau(self, morceau, target_lang, nom, progress_callback):
+        """Entrées de glossaire d'un morceau ; None si l'appel échoue."""
+        langue = self.lang_name(target_lang)
+        consigne = (
+            f"Extrait d'un document à traduire vers {langue}. Ne traduis pas "
+            "le texte : relève ses TERMES (25 au plus) — notions techniques, "
+            "termes propres au domaine, désignations officielles, noms à "
+            "garder. Pas le vocabulaire banal. "
+            + self._REGLE_TERMES + "\nPour chacun :\n"
+            '- "source" : la forme EXACTE du texte ;\n'
+            '- "sens" : son sens DANS CE TEXTE, en français, 3 à 8 mots ;\n'
+            f'- "cible" : le terme UNIQUE à employer en {langue} ; identique '
+            "à la source pour un nom propre, une marque ou un sigle à garder.\n"
+            "Un même mot employé dans DEUX sens différents (« charge » d'un "
+            "chariot, « charge » d'une facture) donne DEUX entrées.\n"
+            'Réponds en JSON : {"termes": [{"source": "...", "sens": "...", '
+            '"cible": "..."}]}.\n\n<<<\n' + morceau + "\n>>>")
+        try:
+            rep = self._appel([{"role": "user", "content": consigne}], nom,
+                              2048, progress_callback)
+            termes = json.loads(self._clean_json_text(
+                rep.choices[0].message.content or "")).get("termes", [])
+            return [{"source": str(t["source"]).strip(),
+                     "sens": str(t.get("sens", "")).strip()[:80],
+                     "cible": str(t["cible"]).strip()}
+                    for t in termes if isinstance(t, dict)
+                    and str(t.get("source", "")).strip()
+                    and str(t.get("cible", "")).strip()]
+        except Exception as e:
+            if progress_callback:
+                progress_callback(f"⚠️ Glossaire : extrait ignoré ({e})")
+            return None
+
+    def _fusionner_glossaire(self, listes, target_lang, nom, progress_callback):
+        """Une entrée par NOTION. Même source, même cible : fusionnées. Même
+        source, cibles différentes : un arbitrage tranche entre deux SENS
+        (deux entrées gardées) et deux traductions d'une même notion (une
+        seule). Arbitrage impossible : les entrées restent telles quelles —
+        le sens joint à chacune suffit au modèle pour choisir."""
+        groupes, compte = {}, {}
+        for liste in listes:
+            for e in liste:
+                cle = runtags._nu(e["source"])
+                variantes = groupes.setdefault(cle, [])
+                compte[cle] = compte.get(cle, 0) + 1
+                if not any(runtags._nu(v["cible"]) == runtags._nu(e["cible"])
+                           for v in variantes):
+                    variantes.append(e)
+        conflits = {c: v for c, v in groupes.items() if len(v) > 1}
+        if conflits:
+            tranche = self._arbitrer_glossaire(conflits, target_lang, nom,
+                                               progress_callback)
+            for cle, entrees in tranche.items():
+                if cle in conflits and entrees:
+                    groupes[cle] = entrees
+        ordre = sorted(groupes, key=lambda c: -compte[c])
+        return [e for c in ordre for e in groupes[c]][:self._GLOSSAIRE_MAX]
+
+    def _arbitrer_glossaire(self, conflits, target_lang, nom, progress_callback):
+        langue = self.lang_name(target_lang)
+        cas = [{"source": v[0]["source"],
+                "variantes": [{"sens": e["sens"], "cible": e["cible"]} for e in v]}
+               for v in conflits.values()]
+        consigne = (
+            f"Glossaire d'un document à traduire vers {langue}. Ces termes "
+            "ont reçu plusieurs traductions selon les passages. Pour chacun : "
+            "si les variantes désignent la MÊME notion, garde UNE seule "
+            "entrée (la traduction la plus juste) ; si elles désignent des "
+            "notions DIFFÉRENTES, garde une entrée par notion, avec son sens.\n"
+            'Réponds en JSON : {"termes": [{"source": "...", "sens": "...", '
+            '"cible": "..."}]}.\n\n' + json.dumps(cas, ensure_ascii=False))
+        try:
+            rep = self._appel([{"role": "user", "content": consigne}], nom,
+                              4096, progress_callback)
+            termes = json.loads(self._clean_json_text(
+                rep.choices[0].message.content or "")).get("termes", [])
+        except Exception:
+            return {}
+        tranche = {}
+        for t in termes:
+            if not (isinstance(t, dict) and str(t.get("source", "")).strip()
+                    and str(t.get("cible", "")).strip()):
+                continue
+            tranche.setdefault(runtags._nu(t["source"]), []).append(
+                {"source": str(t["source"]).strip(),
+                 "sens": str(t.get("sens", "")).strip()[:80],
+                 "cible": str(t["cible"]).strip()})
+        return tranche
 
     def translate_json(self, json_path, target_lang="en", progress_callback=None, limit=None,
                        model=None, max_tokens=8192, fiche=None, should_stop=None):
