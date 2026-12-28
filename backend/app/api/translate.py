@@ -1537,7 +1537,8 @@ def _lire_page_servie(chemin: str, filigrane: bool) -> bytes | None:
             or os.stat(filigranee).st_mtime_ns <= os.stat(chemin).st_mtime_ns):
         with open(chemin, "rb") as f:
             brut = f.read()
-        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None))
+        # Le `.wm.pdf` voisin sert déjà de cache : pas de cache partagé en plus.
+        ecrire_atomiquement(filigranee, rasterize_for_trial(brut, None, portee=None))
     with open(filigranee, "rb") as f:
         return f.read()
 
