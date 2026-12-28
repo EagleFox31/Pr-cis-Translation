@@ -19,6 +19,7 @@ from lxml import etree
 
 from engines import incorpores
 from engines import runtags
+from engines.docx.pagination import expliciter_changements_de_page
 
 # ── Namespace WordprocessingML ────────────────────────────────────────────────
 W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -384,6 +385,10 @@ class DOCXTranslatorEngine:
             for p in txbx.findall(f'.//{_w("p")}'):
                 eid = next_id('txbx_para')
                 if eid in translation_map: self._inject_paragraph(p, translation_map[eid])
+
+        # Le texte traduit, plus long, ne doit pas faire remonter la suite sur
+        # la page d'un tableau flottant qui remplissait la sienne.
+        expliciter_changements_de_page(body)
 
         self._save_xml(tree, doc_xml)
 
