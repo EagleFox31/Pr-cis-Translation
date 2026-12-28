@@ -127,6 +127,21 @@ def _poser_images_fichier(chemin: str, table: dict[str, bytes]) -> None:
         logger.warning("Images non posées dans %s : %s", os.path.basename(chemin), e)
 
 
+_LOTS = re.compile(r"^(?:Progression|Reprise) : (\d+)/(\d+) lots")
+
+
+def _suivre_lots(job_id: str, cb):
+    """Le moteur traduit par lots, pas par pages : chaque « n/N lots » est
+    aussi consigné en base, en pages estimées, sinon la carte de la
+    bibliothèque reste à « 0/32 » jusqu'à la fin (`jobs.sync_fraction`)."""
+    def suivi(msg: str) -> None:
+        cb(msg)
+        m = _LOTS.match(msg or "")
+        if m:
+            jobs.sync_fraction(job_id, int(m.group(1)), int(m.group(2)))
+    return suivi
+
+
 def run_translation_job(
     job_id: str, file_bytes: bytes, filename: str, ext: str,
     target_lang: str, format_opts: dict,
@@ -213,7 +228,7 @@ def run_translation_job(
         elif not os.path.exists(translated_path):
             if not ai_active:
                 raise ValueError("Le traducteur IA n'est pas disponible.")
-            cb_translate = jobs.progress_callback(job_id, "translate")
+            cb_translate = _suivre_lots(job_id, jobs.progress_callback(job_id, "translate"))
             jobs.emit(job_id, "progress", {"step": "translate", "message": "Traduction IA en cours...", "page": 0, "total": None})
             success, result = ai_translator.translate_json(extraction_path, target_lang=target_lang, progress_callback=cb_translate, model=model, max_tokens=max_tokens,
                                                            should_stop=lambda: bool(jobs.arret_demande(job_id)))
