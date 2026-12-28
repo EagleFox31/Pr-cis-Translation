@@ -3844,8 +3844,15 @@ class PDFObjectEngine:
         for r, _, alpha, x in piles:
             if x is not None:
                 vues.setdefault(x, []).append((r, alpha))
+        faits = set()
         for img_index, info in enumerate(infos):
             xref = info[0]
+            # Un même objet peut figurer sous plusieurs noms de ressource
+            # (`get_images` le liste une fois par nom) : ses poses sont toutes
+            # comptées au premier passage, les suivants les doubleraient.
+            if xref in faits:
+                continue
+            faits.add(xref)
             if xref in vues:
                 poses = vues.pop(xref)
             else:
@@ -4155,12 +4162,12 @@ class PDFObjectEngine:
         image = {"pixmap": pix} if pix is not None else {"stream": stream}
         clip = _clip_ops(page, el.get("clips"))
         if not clip:
-            page.insert_image(rect, **image)
+            page.insert_image(rect, keep_proportion=False, **image)
             return
         # `insert_image` ajoute son propre flux de contenu à la page : on
         # l'encadre de la découpe (q … W n … Q) une fois posé.
         avant = set(page.get_contents())
-        page.insert_image(rect, **image)
+        page.insert_image(rect, keep_proportion=False, **image)
         # Une page aux q/Q déséquilibrés reçoit aussi des flux d'encadrement
         # (`wrap_contents`) : seul celui qui invoque l'image (« Do ») est le sien.
         doc = page.parent
